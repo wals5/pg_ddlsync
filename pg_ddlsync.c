@@ -52,6 +52,7 @@
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
@@ -63,6 +64,7 @@
 #include "parser/parse_collate.h"
 #include "parser/parse_type.h"
 #include "parser/parser.h"
+#include "replication/origin.h"
 #include "replication/slot.h"
 #include "replication/walsender.h"
 #include "replication/walsender_private.h"
@@ -88,6 +90,7 @@
 #include "utils/memutils.h"
 #include "utils/multirangetypes.h"
 #include "utils/pg_locale.h"
+#include "utils/pg_lsn.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -920,6 +923,9 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
+static bool types_have_references(List *types);
+static bool ordered_values_have_references(List *args);
+
 /* Built-in reg* types have an implicit binary cast to oid. */
 static bool
 is_oid_alias(Oid type)
@@ -940,14 +946,6 @@ reference_input(Node *node)
 	return node;
 }
 
-static bool
-is_reference_array(Oid type)
-{
-	Oid			element = get_base_element_type(type);
-
-	return OidIsValid(element) && is_oid_alias(element);
-}
-
 /* A numeric cast in either direction loses the name used by logical apply. */
 static bool
 numeric_reference_cast(Oid from, Oid to)
@@ -963,10 +961,44 @@ numeric_reference_cast(Oid from, Oid to)
 	return number == OIDOID || number == INT2OID || number == INT4OID || number == INT8OID;
 }
 
-/* Both operators and direct function calls can order array elements. */
+/*
+ * Range construction, containment and multirange normalization can all
+ * compare bounds. Reject computations on these types as one family instead
+ * of trying to enumerate operators or user-defined range constructors.
+ */
 static bool
-orders_reference_array(Oid fn, List *args)
+is_reference_range(Oid type)
 {
+	char		kind;
+
+	/* No built-in range has an object reference subtype. */
+	if (type < FirstNormalObjectId)
+		return false;
+	kind = get_typtype(getBaseType(type));
+	return (kind == TYPTYPE_RANGE || kind == TYPTYPE_MULTIRANGE) &&
+		types_have_references(list_make1_oid(type));
+}
+
+/* Both operators and direct function calls can order nested values. */
+static bool
+orders_references(Node *node, Oid fn, List *args)
+{
+	ListCell   *lc;
+
+	if (!OidIsValid(fn))
+		return false;
+	if (is_reference_range(exprType(node)))
+		return true;
+	foreach(lc, args)
+	{
+		Oid			type = exprType(lfirst(lc));
+
+		if (IsA(node, ScalarArrayOpExpr) && foreach_current_index(lc) == 1)
+			type = get_base_element_type(type);
+		if (is_reference_range(type))
+			return true;
+	}
+
 	switch (fn)
 	{
 		case F_ARRAY_LT:
@@ -974,12 +1006,25 @@ orders_reference_array(Oid fn, List *args)
 		case F_ARRAY_GT:
 		case F_ARRAY_GE:
 		case F_BTARRAYCMP:
+		case F_WIDTH_BUCKET_ANYCOMPATIBLE_ANYCOMPATIBLEARRAY:
 		case F_ARRAY_LARGER:
 		case F_ARRAY_SMALLER:
 		case F_ARRAY_SORT_ANYARRAY:
 		case F_ARRAY_SORT_ANYARRAY_BOOL:
 		case F_ARRAY_SORT_ANYARRAY_BOOL_BOOL:
-			return is_reference_array(exprType(linitial(args)));
+		case F_RECORD_LT:
+		case F_RECORD_LE:
+		case F_RECORD_GT:
+		case F_RECORD_GE:
+		case F_BTRECORDCMP:
+		case F_RECORD_LARGER:
+		case F_RECORD_SMALLER:
+		case F_RECORD_IMAGE_LT:
+		case F_RECORD_IMAGE_LE:
+		case F_RECORD_IMAGE_GT:
+		case F_RECORD_IMAGE_GE:
+		case F_BTRECORDIMAGECMP:
+			return ordered_values_have_references(args);
 		default:
 			return false;
 	}
@@ -1002,8 +1047,18 @@ contains_local_oid(Node *node, void *context)
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
 	if (IsA(node, MinMaxExpr) &&
-		(is_oid_alias(exprType(node)) || is_reference_array(exprType(node))))
+		ordered_values_have_references(castNode(MinMaxExpr, node)->args))
 		return true;
+
+	/* PostgreSQL represents lexicographic ordering separately from OpExpr. */
+	if (IsA(node, RowCompareExpr))
+	{
+		RowCompareExpr *row = castNode(RowCompareExpr, node);
+
+		if (ordered_values_have_references(row->largs) ||
+			ordered_values_have_references(row->rargs))
+			return true;
+	}
 
 	/* NULLIF returns oid. Only a direct null test discards that value. */
 	if (IsA(node, NullTest) && IsA(castNode(NullTest, node)->arg, NullIfExpr))
@@ -1013,7 +1068,7 @@ contains_local_oid(Node *node, void *context)
 		fn = op->opfuncid;
 		args = op->args;
 	}
-	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
+	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr) || IsA(node, NullIfExpr))
 	{
 		OpExpr    *op = (OpExpr *) node;
 
@@ -1044,9 +1099,9 @@ contains_local_oid(Node *node, void *context)
 			arg = linitial(args);
 	}
 
-	if (orders_reference_array(fn, args))
+	if (orders_references(node, fn, args))
 		return true;
-	if (fn == F_OIDEQ || fn == F_OIDNE)
+	if ((fn == F_OIDEQ || fn == F_OIDNE) && !IsA(node, NullIfExpr))
 	{
 		bool		array = IsA(node, ScalarArrayOpExpr);
 		Node	   *left = reference_input(linitial(args));
@@ -1390,6 +1445,134 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
+/* Only the stored fields participate in a comparison, not domain rules. */
+static List *
+queue_type_members(List *types, Form_pg_type type)
+{
+	Oid			oid = type->oid;
+
+	if (type->typtype == TYPTYPE_DOMAIN)
+		types = list_append_unique_oid(types, type->typbasetype);
+	else if (IsTrueArrayType(type))
+		types = list_append_unique_oid(types, type->typelem);
+	else if (type->typtype == TYPTYPE_RANGE)
+		types = list_append_unique_oid(types, get_range_subtype(oid));
+	else if (type->typtype == TYPTYPE_MULTIRANGE)
+		types = list_append_unique_oid(types, get_multirange_range(oid));
+	else if (type->typtype == TYPTYPE_COMPOSITE)
+	{
+		TupleDesc	fields = lookup_rowtype_tupdesc(oid, -1);
+
+		types = queue_column_types(types, fields);
+		ReleaseTupleDesc(fields);
+	}
+	return types;
+}
+
+static bool
+types_have_references(List *types)
+{
+	for (int i = 0; i < list_length(types); i++)
+	{
+		Oid			oid = list_nth_oid(types, i);
+		HeapTuple	tup;
+
+		if (oid == RECORDOID || oid == RECORDARRAYOID)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot determine the fields of an anonymous record used for ordering"),
+					 errhint("Cast the record to a named composite type or compare individual fields.")));
+		if (is_oid_alias(oid))
+			return true;
+		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for type %u", oid);
+		types = queue_type_members(types, (Form_pg_type) GETSTRUCT(tup));
+		ReleaseSysCache(tup);
+	}
+	list_free(types);
+	return false;
+}
+
+/* Polymorphic OUT types are resolved by argument position, before planning. */
+static TupleDesc
+ordered_record_desc(Node *value)
+{
+	FuncExpr	call;
+	HeapTuple	proc;
+
+	if (!IsA(value, FuncExpr))
+		return get_expr_result_tupdesc(value, true);
+
+	call = *castNode(FuncExpr, value);
+	proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(call.funcid));
+	if (!HeapTupleIsValid(proc))
+		elog(ERROR, "cache lookup failed for function %u", call.funcid);
+	call.args = expand_function_arguments(call.args, false, call.funcresulttype, proc);
+	ReleaseSysCache(proc);
+	return get_expr_result_tupdesc((Node *) &call, true);
+}
+
+/*
+ * Anonymous records have no type OID for their fields. Follow only the
+ * result expressions, leaving conditions to contains_local_oid. For a
+ * function with OUT parameters ask core for the actual result descriptor.
+ */
+static List *
+queue_ordered_value(List *types, Node *value)
+{
+	Oid			type = exprType(value);
+	ListCell   *lc;
+	List	   *fields;
+
+	check_stack_depth();
+	if (type != RECORDOID && type != RECORDARRAYOID)
+		return list_append_unique_oid(types, type);
+	if (IsA(value, RowExpr))
+		fields = castNode(RowExpr, value)->args;
+	else if (IsA(value, ArrayExpr))
+		fields = castNode(ArrayExpr, value)->elements;
+	else if (IsA(value, CoalesceExpr))
+		fields = castNode(CoalesceExpr, value)->args;
+	else if (IsA(value, MinMaxExpr))
+		fields = castNode(MinMaxExpr, value)->args;
+	else if (IsA(value, CaseExpr))
+	{
+		CaseExpr   *expr = castNode(CaseExpr, value);
+
+		foreach(lc, expr->args)
+			types = queue_ordered_value(types, (Node *) lfirst_node(CaseWhen, lc)->result);
+		return queue_ordered_value(types, (Node *) expr->defresult);
+	}
+	else
+	{
+		TupleDesc	desc;
+
+		if (IsA(value, Const) && castNode(Const, value)->constisnull)
+			return types;
+		desc = ordered_record_desc(value);
+		if (desc == NULL)
+			return list_append_unique_oid(types, type);	/* unresolved record */
+		types = queue_column_types(types, desc);
+		FreeTupleDesc(desc);
+		return types;
+	}
+	foreach(lc, fields)
+		types = queue_ordered_value(types, lfirst(lc));
+	return types;
+}
+
+static bool
+ordered_values_have_references(List *args)
+{
+	List	   *types = NIL;
+	ListCell   *lc;
+
+	foreach(lc, args)
+		types = queue_ordered_value(types, lfirst(lc));
+	return types_have_references(types);
+}
+
 /* Follow direct types and function or operator results in pg_depend. */
 static List *
 queue_expression_types(List *types, Oid classid, Oid objid)
@@ -1472,26 +1655,13 @@ expand_type_dependencies(List *types, int start, List **enums)
 		if (!HeapTupleIsValid(tup))
 			elog(ERROR, "cache lookup failed for type %u", oid);
 		type = (Form_pg_type) GETSTRUCT(tup);
+		types = queue_type_members(types, type);
 		if (type->typtype == TYPTYPE_DOMAIN)
 		{
-			types = list_append_unique_oid(types, type->typbasetype);
 			/* Domain defaults belong to pg_type, but each CHECK owns its dependencies. */
 			if (!heap_attisnull(tup, Anum_pg_type_typdefaultbin, NULL))
 				types = queue_expression_types(types, TypeRelationId, oid);
 			types = queue_domain_checks(types, oid);
-		}
-		else if (IsTrueArrayType(type))
-			types = list_append_unique_oid(types, type->typelem);
-		else if (type->typtype == TYPTYPE_RANGE)
-			types = list_append_unique_oid(types, get_range_subtype(oid));
-		else if (type->typtype == TYPTYPE_MULTIRANGE)
-			types = list_append_unique_oid(types, get_multirange_range(oid));
-		else if (type->typtype == TYPTYPE_COMPOSITE)
-		{
-			TupleDesc	fields = lookup_rowtype_tupdesc(oid, -1);
-
-			types = queue_column_types(types, fields);
-			ReleaseTupleDesc(fields);
 		}
 		else if (enums && type->typtype == TYPTYPE_ENUM)
 		{
@@ -3435,6 +3605,50 @@ pub_list_has_channel_pub(List *publications)
 	return false;
 }
 
+/*
+ * Apply restarts with the new publication list, even for older WAL. The
+ * caller supplies a fresh publisher cutoff after quiescing writes. Compare
+ * it with applied progress, not the sender's latest reported WAL position.
+ */
+static void
+check_subscription_cutoff(AlterSubscriptionStmt *as, Oid subid)
+{
+	DefElem    *option = find_defelem(as->options, "ddlsync_cutoff");
+	char		origin[NAMEDATALEN];
+	XLogRecPtr	cutoff;
+	XLogRecPtr	applied;
+
+	if (option == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("removing publications requires ddlsync_cutoff"),
+				 errhint("Pause writes on the publisher, record pg_current_wal_insert_lsn(), replicate a marker and supply the recorded LSN in WITH (ddlsync_cutoff = '...').")));
+
+	/* Consume the extension option before core validates its own options. */
+	as->options = list_delete_ptr(as->options, option);
+	if (find_defelem(as->options, "ddlsync_cutoff"))
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("conflicting or redundant options"),
+				 errdetail("Specify ddlsync_cutoff only once.")));
+
+	cutoff = pg_lsn_in_safe(defGetString(option), NULL);
+	if (XLogRecPtrIsInvalid(cutoff))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("ddlsync_cutoff must be a valid nonzero LSN")));
+
+	ReplicationOriginNameForLogicalRep(subid, InvalidOid, origin, sizeof(origin));
+	applied = replorigin_get_progress(replorigin_by_name(origin, false), false);
+	if (applied < cutoff)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("subscription has not reached ddlsync_cutoff"),
+				 errdetail("Subscription \"%s\" has applied through %X/%08X, cutoff is %X/%08X.",
+						   as->subname, LSN_FORMAT_ARGS(applied), LSN_FORMAT_ARGS(cutoff)),
+				 errhint("Keep the old publications until the subscription has applied the marker.")));
+}
+
 static void
 check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 {
@@ -3580,30 +3794,29 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 			bool		detach = as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION
 				? lists_channel : !lists_channel;
 			DefElem    *refresh = find_defelem(as->options, "refresh");
-			Relation	regrel;
-			bool		empty;
 
-			/* With refresh, core will compute the remaining routes below. */
-			if (!detach && (!refresh || defGetBoolean(refresh)))
-				return;
+			if (detach || (refresh && !defGetBoolean(refresh)))
+			{
+				Relation	regrel = table_open(registry, AccessShareLock);
+				bool		empty = relation_is_empty(regrel);
 
-			regrel = table_open(registry, AccessShareLock);
-			empty = relation_is_empty(regrel);
-			table_close(regrel, AccessShareLock);
-			if (empty)
-				return;
+				table_close(regrel, AccessShareLock);
+				if (!empty && detach)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
+									as->subname),
+							 errhint("Unregister or drop managed tables before detaching p_ddl.")));
+				if (!empty)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("cannot verify registered tables on subscription \"%s\" with refresh = false",
+									as->subname),
+							 errhint("Keep the default refresh when removing publications.")));
+			}
 
-			if (detach)
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
-								as->subname),
-						 errhint("Unregister or drop managed tables before detaching p_ddl.")));
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("cannot verify registered tables on subscription \"%s\" with refresh = false",
-							as->subname),
-					 errhint("Keep the default refresh when removing publications.")));
+			/* Even the first registration can still be queued. */
+			check_subscription_cutoff(as, subid);
 		}
 	}
 }
@@ -3786,14 +3999,8 @@ check_column_actions(List *added_or_dropped, const char *name)
 }
 
 /*
- * Classify ALTER TABLE subcommands under the A / B / C model:
- * - Set B (structural changes): validated and synchronized to subscribers
- *   (returns true via has_sync_cmd).
- * - Set C (blacklist): breaks logical replication or single-table invariants
- *   (rejected before execution).
- * - Set A (all remaining operational subcommands: reloptions/autovacuum,
- *   SET STATISTICS/STORAGE/COMPRESSION, OWNER TO, triggers/RLS toggles, etc.):
- *   allowed locally on publisher without emitting channel events.
+ * A mixed ALTER may include local operations alongside synchronized changes.
+ * Reject the whole statement if any subcommand is unsupported or unknown.
  */
 static bool
 validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
@@ -3817,9 +4024,14 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
+		/* Require an explicit decision for each new AlterTableType. */
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch-enum"
+#endif
 		switch (cmd->subtype)
 		{
-			/* ---- Set B: Synchronized structural subcommands ---- */
+			/* Synchronized structural changes. */
 			case AT_AddColumn:
 				{
 					ColumnDef  *coldef;
@@ -3972,7 +4184,53 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 				has_sync_cmd = true;
 				break;
 
-			/* ---- Set C: Blacklist breaking replication invariants ---- */
+			/* Local operations.  Core checks applicability to the relation. */
+			case AT_SetStatistics:
+			case AT_SetOptions:
+			case AT_ResetOptions:
+			case AT_SetStorage:
+			case AT_SetCompression:
+			case AT_AlterColumnGenericOptions:
+			case AT_ChangeOwner:
+			case AT_ClusterOn:
+			case AT_DropCluster:
+			case AT_SetLogged:
+			case AT_DropOids:
+			case AT_SetTableSpace:
+			case AT_SetRelOptions:
+			case AT_ResetRelOptions:
+			case AT_EnableTrig:
+			case AT_EnableAlwaysTrig:
+			case AT_EnableReplicaTrig:
+			case AT_DisableTrig:
+			case AT_EnableTrigAll:
+			case AT_DisableTrigAll:
+			case AT_EnableTrigUser:
+			case AT_DisableTrigUser:
+			case AT_EnableRule:
+			case AT_EnableAlwaysRule:
+			case AT_EnableReplicaRule:
+			case AT_DisableRule:
+			case AT_EnableRowSecurity:
+			case AT_DisableRowSecurity:
+			case AT_ForceRowSecurity:
+			case AT_NoForceRowSecurity:
+			case AT_GenericOptions:
+				break;
+
+			/* Generated internally by core, not raw ALTER TABLE actions. */
+			case AT_AddColumnToView:
+			case AT_CookedColumnDefault:
+			case AT_AddIndex:
+			case AT_ReAddIndex:
+			case AT_ReAddConstraint:
+			case AT_ReAddDomainConstraint:
+			case AT_ReAddComment:
+			case AT_ReplaceRelOptions:
+			case AT_ReAddStatistics:
+				break;
+
+			/* Unsupported or unrecognized structural changes. */
 			case AT_SetUnLogged:
 			case AT_SetAccessMethod:
 			case AT_AddInherit:
@@ -3984,13 +4242,13 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 			case AT_DetachPartitionFinalize:
 			case AT_AddIndexConstraint:
 			case AT_AlterConstraint:
+			default:
 				ereport_unsupported_managed_ddl(relid);
 				break;
-
-			/* ---- Set A: Operational / local metadata pass-through ---- */
-			default:
-				break;
 		}
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 	}
 
 	foreach(lc, alter->cmds)
@@ -5518,7 +5776,7 @@ needs_private_tree(Node *stmt)
 		return castNode(CreatePublicationStmt, stmt)->for_all_tables;
 	if (IsA(stmt, AlterPublicationStmt))
 		return castNode(AlterPublicationStmt, stmt)->for_all_tables;
-	return IsA(stmt, CreateSubscriptionStmt);
+	return IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt);
 }
 
 static void

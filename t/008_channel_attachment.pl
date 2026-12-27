@@ -47,6 +47,9 @@ for my $action ('ADD', 'SET')
 	my $reject = "START-06.attach-without-refresh";
 	my $pubs = $action eq 'ADD' ? 'p_ddl' : 'p_biz, p_ddl';
 	my $attach = "ALTER SUBSCRIPTION sub_biz $action PUBLICATION $pubs";
+	my $remove = $action eq 'ADD' ? 'DROP PUBLICATION p_ddl' : 'SET PUBLICATION p_biz';
+	my $detach = "ALTER SUBSCRIPTION sub_biz $remove";
+	my $empty = $action eq 'ADD' ? 'ROUTE-20.empty-drop' : 'ROUTE-20.empty-set';
 	my ($ret, $stdout, $stderr) =
 	  $sub->psql('postgres', "$attach WITH (refresh = false)");
 	isnt($ret, 0, "$reject\@$key-reject rejects $action without a refresh");
@@ -59,7 +62,8 @@ for my $action ('ADD', 'SET')
 		"$reject\@$key-mapping rejection preserves the original table mapping");
 
 	$id++;
-	$pub->safe_psql('postgres', "INSERT INTO orders (id) VALUES ($id)");
+	my $cutoff = $pub->safe_psql('postgres', "SELECT pg_current_wal_insert_lsn();
+INSERT INTO orders (id) VALUES ($id)");
 	$pub->wait_for_catchup('sub_biz');
 	is($sub->safe_psql('postgres', "SELECT id FROM orders WHERE id = $id"),
 		$id, "$reject\@$key-next native replication still works after rejected $action");
@@ -67,7 +71,7 @@ for my $action ('ADD', 'SET')
 	# If this regresses, detach before retrying to avoid a duplicate ADD.
 	if ($ret == 0)
 	{
-		$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_biz DROP PUBLICATION p_ddl');
+		$sub->safe_psql('postgres', "$detach WITH (ddlsync_cutoff = '$cutoff')");
 		wait_ready($pub, $sub, 'sub_biz');
 	}
 
@@ -77,6 +81,12 @@ for my $action ('ADD', 'SET')
 	wait_channel($pub, $sub, 'sub_biz');
 	is($sub->safe_psql('postgres', $mapping),
 		"ddlsync.ddl_channel|r\norders|r", "$attach_case\@ready makes the channel READY");
+
+	# An empty registry cannot rule out a registration still in transit.
+	my ($rc, undef, $err) = $sub->psql('postgres', "\\set VERBOSITY verbose\n$detach");
+	ok($rc && $err =~ /55000:.*removing publications requires ddlsync_cutoff/,
+		"$empty\@missing cannot detach before the first registration without a cutoff") or diag($err);
+	BAIL_OUT("lost the channel before registration") unless $rc;
 
 	my $column = "amount_$id";
 	$id++;
@@ -101,10 +111,13 @@ COMMIT;
 		"0|\n1|\n2|42", 'JOIN-03.initial-copy@rows preserves copied and live rows once')
 	  if $action eq 'ADD';
 
+	$cutoff = $pub->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
 	$pub->safe_psql('postgres', "SELECT ddlsync.unregister_table('orders')");
 	$pub->wait_for_catchup('sub_biz');
-	$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_biz DROP PUBLICATION p_ddl');
+	$sub->safe_psql('postgres', "$detach WITH (ddlsync_cutoff = '$cutoff')");
 	wait_ready($pub, $sub, 'sub_biz');
+	is($sub->safe_psql('postgres', $mapping), 'orders|r',
+		"$empty\@detached removal after unregistration preserves the native mapping");
 }
 
 $sub->stop;

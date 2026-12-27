@@ -12,6 +12,7 @@ subscribe($pub, $sub, 'sales', undef, 'WITH (disable_on_error = true)');
 my $a = $pub->background_psql('postgres');
 my $b = $sub->background_psql('postgres');
 my $marker = 0;
+my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
 
 sub migrate
 {
@@ -32,7 +33,6 @@ sub rejected
 {
 	my ($sql, $state, $id, $variant) = @_;
 	my $check = $id . '@' . (defined $variant ? "$variant-" : '');
-	my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
 	my $before = $a->query_safe($events);
 	my ($rc, undef, $err) = $pub->psql('postgres', "\\set VERBOSITY verbose\n$sql");
 	ok($rc && $err =~ /ERROR:\s+$state:/, $check . "error rejected with $state") or diag($err);
@@ -456,6 +456,23 @@ ALTER TABLE fees DROP f2, DROP f4, DROP f6, DROP f8;
 UPDATE fees SET rate=2 WHERE id=2});
 both('SELECT * FROM fees ORDER BY id', "1|7|9|10|1\n2|17|9|10|2\n3||||1\n4||||1",
 	'surviving columns retain order and historical values', 'MIX-21.drop@rows');
+
+# Keep the settings on either side of ADD COLUMN local on a successful retry.
+my $mixed = q{ALTER TABLE fees ALTER rate SET STATISTICS 125,
+    ADD COLUMN tax int DEFAULT 7, SET (fillfactor=80)};
+my $settings = q{SELECT attstattarget, reloptions FROM pg_attribute JOIN pg_class ON attrelid=pg_class.oid
+WHERE attrelid='fees'::regclass AND attname='rate'};
+rejected("$mixed, SET ACCESS METHOD heap", '0A000', 'MIX-23.reject');
+both("$settings; SELECT count(*) FROM pg_attribute WHERE attrelid='fees'::regclass AND attname='tax'",
+	"|\n0", 'no local settings or new column', 'MIX-23.reject@unchanged');
+
+my $before = $a->query_safe($events);
+migrate("$mixed; INSERT INTO fees(id) VALUES (5)");
+is($a->query_safe($events), $before + 1, 'MIX-23.retry@events only ADD COLUMN emits an event');
+is($a->query_safe($settings), '125|{fillfactor=80}', 'MIX-23.retry@pub both settings applied');
+is($b->query_safe($settings), '|', 'MIX-23.retry@sub both settings remain local');
+both('SELECT id,tax FROM fees ORDER BY id', "1|7\n2|7\n3|7\n4|7\n5|7",
+	'backfill and next insert', 'MIX-23.retry@rows');
 
 my $report = '\i tools/schema.sql';
 is($sub->safe_psql('postgres', $report), $pub->safe_psql('postgres', $report),

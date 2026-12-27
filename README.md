@@ -194,9 +194,11 @@ With the default settings, at least one active `pgoutput` stream must subscribe 
 
 The publisher checks the active senders' `START_REPLICATION` commands before writing the registry or channel. Keep `track_activities` enabled and allow enough space in `track_activity_query_size` for the full command, including long publication lists. If any sender's publication list cannot be verified, registration fails with the slot name and a configuration hint. Recheck coverage when changing subscriptions after registration.
 
-On the publisher, each subscriber must keep at least one of its current publications covering the registered table. Renaming a publication also removes its old name. To replace a route, add the new publication to the affected subscriptions first and wait for streaming. If a slot is offline or its publications cannot be verified, reconnect it before removing the redundant route.
+Keep at least one publication covering each registered table on every intended subscriber. Renaming a publication also removes its old name. Add the replacement first and [drain the old route](./docs/operations.md#replace-a-publication) before removing it. A streaming sender can still have an apply backlog.
 
-On the subscriber, keep the default refresh when removing publications so PostgreSQL can verify the remaining table mappings. To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
+**Change for existing scripts.** On a subscription that already includes `p_ddl`, a `DROP PUBLICATION` or a `SET PUBLICATION` that removes names now requires `WITH (ddlsync_cutoff = '…')` on that statement. This applies even when the local registry is empty. Use a fresh publisher LSN after pausing writes. Keep the default refresh so PostgreSQL can verify the remaining mappings. Adding names alone needs no cutoff.
+
+To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it before detaching. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
 
 ### Adding a subscriber to a registered table
 
@@ -270,11 +272,13 @@ Register a standalone heap table. A table created with `CREATE TABLE ... OF` has
 
 Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
 
-Object references can have opposite OID order on different nodes. Stored generated columns, backfills on populated tables, enforced table and domain `CHECK` constraints, index expressions and partial index predicates reject ordering by those IDs, including `LEAST`, `GREATEST`, `array_sort` and comparisons such as `ARRAY[a] < ARRAY[b]`. Use stable keys for ordering.
+Object references can have opposite OID order on different nodes. Stored generated columns, backfills on populated tables, enforced table and domain `CHECK` constraints, index expressions and partial index predicates reject ordering by those IDs, including `LEAST`, `GREATEST`, `array_sort`, `width_bucket` with array thresholds and comparisons such as `ARRAY[a] < ARRAY[b]`. This includes references inside records and arrays. For example, `btrecordcmp(ROW(a), ROW(b))` orders the underlying references. Use stable keys for ordering. Ordinary record equality and sorting numeric fields remain supported. For a function returning `record`, declare its output fields with `OUT` parameters or use a named composite. Ordering a record with an unknown layout raises `0A000`. Use qualified object names inside functions and keep their behavior identical on all nodes.
+
+Range construction and containment can compare bounds. PostgreSQL also sorts the components of a multirange. In these checked expressions, functions and operators that directly take or return ranges or multiranges with object references in their bounds are unsupported. Use a stable range subtype such as an integer or date.
 
 References of the same type support equality, inequality, `IN`, `= ANY` and `NULLIF(a, b) IS NOT NULL`. PostgreSQL may print `::oid` on both references in an equality test. Comparing against numeric IDs or storing the numeric result of `NULLIF(a, b)` is rejected. For a `CHECK` or index that compares against an array literal, the schema report may show `::oid[]` on one node and `::oid` on each element on another. PostgreSQL can print the same reference comparison both ways.
 
-Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
+Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local. A single `ALTER TABLE` can mix local settings with synchronized changes. An unsupported or unknown subcommand rejects the entire statement.
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
