@@ -22,12 +22,52 @@ CREATE INDEX by_qty ON "Order Details"."Line Items" (qty);
 INSERT INTO "Order Details"."Line Items" VALUES (1, 9)});
 $pub->wait_for_catchup('sync');
 
+# Run the restore half of the guide's shell example with the same full
+# archive on isolated databases. Each guard alone would reject post-data DDL.
+sub check_guarded_restore
+{
+	my ($db, $cmd) = @_;
+	for my $case (
+		['ready', 'require_ready_ddl = on', qr/no ready logical replication slot/],
+		['named', "required_ddl_slots = 'sync'", qr/slot "sync" has no matching stream/])
+	{
+		my ($name, $setting, $error) = @$case;
+		my $id = "REC-04.$name";
+		$db->safe_psql('postgres', "CREATE DATABASE $name");
+		$db->safe_psql('postgres', "ALTER DATABASE $name SET pg_ddlsync.$setting");
+		local $ENV{RESTORED} = $db->connstr($name);
+		$db->command_ok($cmd, "$id\@restore restore without slots");
+		is($db->safe_psql($name, q{
+SELECT o.id, o.qty, pg_get_constraintdef(c.oid)
+FROM ddlsync.managed_tables m
+JOIN pg_constraint c ON c.conrelid = m.relid AND c.contype = 'p'
+CROSS JOIN public.orders o
+WHERE m.relid = 'public.orders'::regclass}), '1|8|PRIMARY KEY (id)',
+			"$id\@snapshot restore the row, registration and primary key together");
+		my ($rc, undef, $err) = $db->psql($name, 'ALTER TABLE orders ADD COLUMN note text');
+		isnt($rc, 0, "$id\@rejected a new session still requires a route");
+		like($err, $error, "$id\@diagnostic the original guard is active");
+	}
+
+	# A conflicting publication fails after table data and constraints.
+	$db->safe_psql('postgres', 'CREATE DATABASE conflict');
+	$db->safe_psql('conflict', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+	local $ENV{RESTORED} = $db->connstr('conflict');
+	$db->command_fails_like($cmd, qr/publication "p_biz" already exists/,
+		'fail late in restore');
+	is($db->safe_psql('conflict', q{
+SELECT to_regclass('public.orders') IS NULL AND to_regnamespace('ddlsync') IS NULL
+   AND to_regclass('public."Line Items"') IS NULL AND to_regnamespace('"Order Details"') IS NULL
+   AND NOT EXISTS (SELECT FROM pg_extension WHERE extname = 'pg_ddlsync')
+   AND EXISTS (SELECT FROM pg_publication WHERE pubname = 'p_biz')
+   AND NOT EXISTS (SELECT FROM pg_publication WHERE pubname = 'p_ddl')}),
+		't', 'REC-04.conflict@rollback leave no partial restore');
+}
+
 sub restore_publisher
 {
 	my ($source, $name, @options) = @_;
-	my $archive = PostgreSQL::Test::Utils::tempdir() . '/pub.dump';
-	$source->command_ok(['pg_dump', '-Fc', '-f', $archive, @options, 'postgres'],
-		"dump the publisher for $name");
+	my $dir = PostgreSQL::Test::Utils::tempdir();
 	my $db = PostgreSQL::Test::Cluster->new($name);
 	$db->init(allows_streaming => 'logical');
 	$db->append_conf('postgresql.conf', "shared_preload_libraries = 'pg_ddlsync'");
@@ -36,8 +76,23 @@ sub restore_publisher
 	$db->safe_psql('postgres', q{
 CREATE TABLE unrelated(id int PRIMARY KEY, info text);
 DROP TABLE unrelated});
-	$db->command_ok(['pg_restore', '--exit-on-error', '-d', 'postgres', $archive],
-		"restore $name without filtering publications");
+
+	# Run the full example once. Reuse its restore command for the same
+	# archive under different settings and for the simulated legacy dump.
+	my ($example, $restore) = slurp_file('docs/operations.md')
+	  =~ /^```sh\n(pg_dump [^\n]+\n(.+?))^```/ms
+	  or die 'missing publisher restore example';
+	my $shell = sub { return ['sh', '-ec', qq{cd "\$1"\n$_[0]}, 'restore', $dir] };
+	local $ENV{PUBLISHER} = $source->connstr('postgres');
+	local $ENV{RESTORED} = $db->connstr('postgres');
+	if (@options)
+	{
+		$source->command_ok(['pg_dump', '-Fc', '-f', "$dir/publisher.dump", @options, 'postgres'],
+			"dump the publisher for $name");
+		$example = $restore;
+	}
+	$db->command_ok($shell->($example), "restore $name without filtering publications");
+	check_guarded_restore($db, $shell->($restore)) unless @options;
 	return $db;
 }
 

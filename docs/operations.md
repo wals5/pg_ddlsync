@@ -299,22 +299,30 @@ A corrected default changes future inserts. Check for earlier backfill differenc
 
 A full `pg_dump` includes registered tables by qualified name and preserves registration timestamps. PostgreSQL resolves the names to the new local OIDs. The dump omits historical channel rows. Restoring creates a new origin ID. The extension accepts the two redundant declarations of the insert-only `p_ddl` channel emitted by `pg_dump`.
 
-For a planned cutover, pause DDL and writes on the old publisher and let the subscriber catch up. Keep the old writer fenced. Install the matching build and preload it on the destination server. Restore into an empty database with the required roles in place.
+For a planned cutover, pause DDL and writes on the old publisher, let the subscriber catch up and keep the old writer fenced. Install and preload the matching build on the destination and provision the required roles. Set `RESTORED` to a superuser connection to an **empty, isolated database** with no application clients, subscriptions or outgoing streams. Use a connection string without an `options` parameter so libpq reads `PGOPTIONS`. Leave extension creation to the dump.
+
+Logical slots do not move with a dump. Once registrations load, either [readiness setting](#publisher-promotion) can block later steps such as adding primary keys. On this isolated target only, override both settings for the `pg_restore` session. Keep the server and migration settings in place. Do not export these overrides or use them for live migrations.
 
 ```sh
-pg_dump -Fc -d "$PUBLISHER" -f publisher.dump
-pg_restore --exit-on-error -d "$RESTORED" publisher.dump
+pg_dump -Fc -d "$PUBLISHER" -f publisher.dump &&
+PGOPTIONS='-c pg_ddlsync.require_ready_ddl=off -c pg_ddlsync.required_ddl_slots=' \
+  pg_restore --single-transaction --exit-on-error -d "$RESTORED" publisher.dump
 ```
 
-Compare the following list on both publishers, then [check publication membership](#existing-databases) and [compare definitions](#compare-definitions) with the subscriber.
+Stop on any error. A restore error rolls back the transaction. Correct the cause and retry only on an empty target. If an earlier attempt ran without `--single-transaction`, it may have left registrations and rows without keys. Recreate the isolated target database before retrying in that case or if the outcome is uncertain.
+
+After success, use a fresh connection. Check that the two settings match the migration policy, compare registrations and timestamps with the old publisher and expect an empty channel.
 
 ```sql
+SHOW pg_ddlsync.require_ready_ddl;
+SHOW pg_ddlsync.required_ddl_slots;
 SELECT relid::text, registered_at FROM ddlsync.managed_tables ORDER BY 1;
+SELECT count(*) FROM ddlsync.ddl_channel;
 ```
 
-Logical slots do not move with a dump. Keep both sides quiescent. For **every** subscribed business table, compare the restored definition and all rows by key with the subscriber. Counts or samples alone cannot establish equivalence. If writes continued past the backup or the baseline is uncertain, stop and reconcile or rebuild from a consistent snapshot.
+Keep both sides quiescent. [Check publication membership](#existing-databases). For **every** subscribed business table, [compare definitions](#compare-definitions), including primary keys and indexes, and compare all rows by key with the subscriber. Counts or samples alone cannot establish equivalence. If writes continued past the backup or the baseline is uncertain, stop and reconcile or rebuild from a consistent snapshot.
 
-Once the snapshots match, [retire the old subscription](#retire-an-incoming-subscription). Disabling it alone still blocks a replacement. Create one subscription to the restored publisher with the recorded business publications and `p_ddl`, a new slot and `WITH (copy_data = false)` to avoid copying the verified rows twice. Check the [new mappings](#before-registration) and [verify delivery](#verify-the-recovered-link) before reopening traffic.
+Once the snapshots match, [retire the old subscription](#retire-an-incoming-subscription). Disabling it alone still blocks a replacement. Create one subscription to the restored publisher with the recorded business publications and `p_ddl`, a new slot and `WITH (copy_data = false)` to avoid copying the verified rows twice. Match `required_ddl_slots` to the new slot names where configured. Before reopening traffic, confirm every expected slot streams the channel and the intended tables, check the [new mappings](#before-registration) and [verify delivery](#verify-the-recovered-link).
 
 Older dumps that omitted registrations cannot recover them automatically. Compare against an independent inventory and register missing tables after verifying the data and subscription mappings.
 
