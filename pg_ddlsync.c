@@ -920,6 +920,8 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
+static bool ordered_values_have_references(List *args);
+
 /* Built-in reg* types have an implicit binary cast to oid. */
 static bool
 is_oid_alias(Oid type)
@@ -940,14 +942,6 @@ reference_input(Node *node)
 	return node;
 }
 
-static bool
-is_reference_array(Oid type)
-{
-	Oid			element = get_base_element_type(type);
-
-	return OidIsValid(element) && is_oid_alias(element);
-}
-
 /* A numeric cast in either direction loses the name used by logical apply. */
 static bool
 numeric_reference_cast(Oid from, Oid to)
@@ -963,9 +957,9 @@ numeric_reference_cast(Oid from, Oid to)
 	return number == OIDOID || number == INT2OID || number == INT4OID || number == INT8OID;
 }
 
-/* Both operators and direct function calls can order array elements. */
+/* Both operators and direct function calls can order nested values. */
 static bool
-orders_reference_array(Oid fn, List *args)
+orders_references(Oid fn, List *args)
 {
 	switch (fn)
 	{
@@ -979,7 +973,29 @@ orders_reference_array(Oid fn, List *args)
 		case F_ARRAY_SORT_ANYARRAY:
 		case F_ARRAY_SORT_ANYARRAY_BOOL:
 		case F_ARRAY_SORT_ANYARRAY_BOOL_BOOL:
-			return is_reference_array(exprType(linitial(args)));
+		case F_RECORD_LT:
+		case F_RECORD_LE:
+		case F_RECORD_GT:
+		case F_RECORD_GE:
+		case F_BTRECORDCMP:
+		case F_RECORD_LARGER:
+		case F_RECORD_SMALLER:
+		case F_RECORD_IMAGE_LT:
+		case F_RECORD_IMAGE_LE:
+		case F_RECORD_IMAGE_GT:
+		case F_RECORD_IMAGE_GE:
+		case F_BTRECORDIMAGECMP:
+		case F_RANGE_LT:
+		case F_RANGE_LE:
+		case F_RANGE_GT:
+		case F_RANGE_GE:
+		case F_RANGE_CMP:
+		case F_MULTIRANGE_LT:
+		case F_MULTIRANGE_LE:
+		case F_MULTIRANGE_GT:
+		case F_MULTIRANGE_GE:
+		case F_MULTIRANGE_CMP:
+			return ordered_values_have_references(args);
 		default:
 			return false;
 	}
@@ -1002,7 +1018,7 @@ contains_local_oid(Node *node, void *context)
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
 	if (IsA(node, MinMaxExpr) &&
-		(is_oid_alias(exprType(node)) || is_reference_array(exprType(node))))
+		ordered_values_have_references(castNode(MinMaxExpr, node)->args))
 		return true;
 
 	/* NULLIF returns oid. Only a direct null test discards that value. */
@@ -1044,7 +1060,7 @@ contains_local_oid(Node *node, void *context)
 			arg = linitial(args);
 	}
 
-	if (orders_reference_array(fn, args))
+	if (orders_references(fn, args))
 		return true;
 	if (fn == F_OIDEQ || fn == F_OIDNE)
 	{
@@ -1390,6 +1406,78 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
+/* Only the stored fields participate in a comparison, not domain rules. */
+static List *
+queue_type_members(List *types, Form_pg_type type)
+{
+	Oid			oid = type->oid;
+
+	if (type->typtype == TYPTYPE_DOMAIN)
+		types = list_append_unique_oid(types, type->typbasetype);
+	else if (IsTrueArrayType(type))
+		types = list_append_unique_oid(types, type->typelem);
+	else if (type->typtype == TYPTYPE_RANGE)
+		types = list_append_unique_oid(types, get_range_subtype(oid));
+	else if (type->typtype == TYPTYPE_MULTIRANGE)
+		types = list_append_unique_oid(types, get_multirange_range(oid));
+	else if (type->typtype == TYPTYPE_COMPOSITE)
+	{
+		TupleDesc	fields = lookup_rowtype_tupdesc(oid, -1);
+
+		types = queue_column_types(types, fields);
+		ReleaseTupleDesc(fields);
+	}
+	return types;
+}
+
+/* Anonymous records have no catalog descriptor. Inspect their output fields. */
+static bool
+anonymous_row_has_reference(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, RowExpr))
+		return ordered_values_have_references(castNode(RowExpr, node)->args);
+	return expression_tree_walker(node, anonymous_row_has_reference, context);
+}
+
+static bool
+ordered_values_have_references(List *args)
+{
+	List	   *types = NIL;
+	ListCell   *lc;
+
+	check_stack_depth();
+	foreach(lc, args)
+	{
+		Node	   *arg = lfirst(lc);
+		Oid			type = exprType(arg);
+
+		if (type == RECORDOID || type == RECORDARRAYOID)
+		{
+			if (anonymous_row_has_reference(arg, NULL))
+				return true;
+		}
+		else
+			types = list_append_unique_oid(types, type);
+	}
+	for (int i = 0; i < list_length(types); i++)
+	{
+		Oid			oid = list_nth_oid(types, i);
+		HeapTuple	tup;
+
+		if (is_oid_alias(oid))
+			return true;
+		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for type %u", oid);
+		types = queue_type_members(types, (Form_pg_type) GETSTRUCT(tup));
+		ReleaseSysCache(tup);
+	}
+	list_free(types);
+	return false;
+}
+
 /* Follow direct types and function or operator results in pg_depend. */
 static List *
 queue_expression_types(List *types, Oid classid, Oid objid)
@@ -1472,26 +1560,13 @@ expand_type_dependencies(List *types, int start, List **enums)
 		if (!HeapTupleIsValid(tup))
 			elog(ERROR, "cache lookup failed for type %u", oid);
 		type = (Form_pg_type) GETSTRUCT(tup);
+		types = queue_type_members(types, type);
 		if (type->typtype == TYPTYPE_DOMAIN)
 		{
-			types = list_append_unique_oid(types, type->typbasetype);
 			/* Domain defaults belong to pg_type, but each CHECK owns its dependencies. */
 			if (!heap_attisnull(tup, Anum_pg_type_typdefaultbin, NULL))
 				types = queue_expression_types(types, TypeRelationId, oid);
 			types = queue_domain_checks(types, oid);
-		}
-		else if (IsTrueArrayType(type))
-			types = list_append_unique_oid(types, type->typelem);
-		else if (type->typtype == TYPTYPE_RANGE)
-			types = list_append_unique_oid(types, get_range_subtype(oid));
-		else if (type->typtype == TYPTYPE_MULTIRANGE)
-			types = list_append_unique_oid(types, get_multirange_range(oid));
-		else if (type->typtype == TYPTYPE_COMPOSITE)
-		{
-			TupleDesc	fields = lookup_rowtype_tupdesc(oid, -1);
-
-			types = queue_column_types(types, fields);
-			ReleaseTupleDesc(fields);
 		}
 		else if (enums && type->typtype == TYPTYPE_ENUM)
 		{
