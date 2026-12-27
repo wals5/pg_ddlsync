@@ -3711,7 +3711,7 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 		Oid			subid;
 		Subscription *sub;
 		bool		managed;
-		bool		changing_pubs;
+		bool		check_cutoff;
 		char		substream;
 		char		subtwophase;
 
@@ -3726,11 +3726,13 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 			return;
 
 		managed = pub_list_has_channel_pub(sub->publications);
-		changing_pubs = as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
+		/* A SET retry may supply a cutoff after membership already changed. */
+		check_cutoff = as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
 			as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION ||
 			(as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION &&
 			 (list_length(sub->publications) != list_length(as->publication) ||
-			  list_difference(sub->publications, as->publication) != NIL));
+			  list_difference(sub->publications, as->publication) != NIL ||
+			  find_defelem(as->options, "ddlsync_cutoff") != NULL));
 		substream = sub->stream;
 		subtwophase = sub->twophasestate;
 		MemoryContextDelete(sub->cxt);
@@ -3804,12 +3806,11 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 						 errmsg("streaming must remain off on a pg_ddlsync subscription")));
 		}
 
-		if (changing_pubs)
+		if (check_cutoff)
 		{
-			bool		detach = as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION
-				? pub_list_has_channel_pub(as->publication)
-				: as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION &&
-				!pub_list_has_channel_pub(as->publication);
+			bool		lists_channel = pub_list_has_channel_pub(as->publication);
+			bool		detach = (as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION && lists_channel) ||
+				(as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION && !lists_channel);
 			DefElem    *refresh = find_defelem(as->options, "refresh");
 
 			if (detach)

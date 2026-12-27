@@ -70,6 +70,8 @@ for my $case (['add', $add], ['set', $set])
 	rejected("$sql WITH ($option)", qr/has not reached ddlsync_cutoff/,
 		"ROUTE-22.$key\@behind reject expansion with pending work");
 }
+rejected("$change SET PUBLICATION p_old, p_ddl WITH ($option)", qr/has not reached ddlsync_cutoff/,
+	'ROUTE-22.join@retry-behind validate an explicit cutoff even when retrying the same list');
 is(target($pubs), '{p_old,p_ddl}', 'ROUTE-22.join@names original publication list is intact');
 is(target("SELECT count(*) FROM pg_subscription_rel WHERE srrelid = 'reports'::regclass"),
 	'0', 'ROUTE-22.join@mapping the failed changes did not start a copy');
@@ -87,6 +89,10 @@ target("$add WITH ($option)");
 wait_channel($a, $b, 'ab');
 is(target('TABLE reports ORDER BY id'), "1|7\n3|8",
 	'ROUTE-22.join@copied initial copy includes the historical backfill');
+target("$set WITH ($option)");
+wait_channel($a, $b, 'ab');
+is(target('TABLE reports ORDER BY id'), "1|7\n3|8",
+	'ROUTE-22.join@retry a SET retry with the same cutoff does not copy rows twice');
 publish(q{
 SELECT ddlsync.refresh_table('reports');
 ALTER TABLE reports ADD COLUMN tax int DEFAULT 4;

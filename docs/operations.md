@@ -203,7 +203,7 @@ ALTER SUBSCRIPTION sub_demo DROP PUBLICATION p_old
     WITH (ddlsync_cutoff = :'cutoff');
 ```
 
-The extension consumes `ddlsync_cutoff` once. An ADD, DROP or SET that changes membership requires the default refresh and a fresh cutoff, even when the registry is empty. A missing or unreached cutoff raises `55000`. To detach `p_ddl`, first unregister all managed tables and verify replay. Creating a new subscription, attaching `p_ddl` for the first time and reordering an unchanged list do not require this option.
+The extension consumes `ddlsync_cutoff` once. An ADD, DROP or SET that changes membership requires the default refresh and a fresh cutoff, even when the registry is empty. A missing or unreached cutoff raises `55000`. To detach `p_ddl`, first unregister all managed tables and verify replay. Creating a new subscription, attaching `p_ddl` for the first time and reordering an unchanged list do not require this option. Retrying a SET with the same names still validates an explicitly supplied cutoff.
 
 The subscriber can check only the supplied LSN against its own origin. It cannot tell whether the cutoff is stale, belongs to another publisher or excludes a later write. If writes resume, start again with a fresh cutoff. If the link has been recreated or changes were already skipped, [compare definitions](#compare-definitions) and reconcile the rows before switching.
 
