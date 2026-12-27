@@ -86,6 +86,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/multirangetypes.h"
 #include "utils/pg_locale.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
@@ -1140,15 +1141,94 @@ check_local_oid(Relation rel, Form_pg_attribute att, Node *expr, bool deparse)
 				 errhint("Use a stable key instead of tableoid or the numeric value of an object reference.")));
 }
 
+/*
+ * A constant is one node even when its value contains nested references.
+ * Inspect the typed values before deparsing can bind a reused index name to
+ * a different object on the subscriber.
+ */
 static void
-check_index_reference(List *pending, Oid indexid)
+check_index_datum(List *pending, Oid type, Datum value)
 {
-	if (list_member_oid(pending, indexid))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("column expression references index \"%s\" before it is available on the subscriber",
-						get_rel_name(indexid)),
-				 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+	Oid			element;
+	char		kind;
+
+	check_stack_depth();
+	type = getBaseType(type);
+	if (type == REGCLASSOID)
+	{
+		Oid			indexid = DatumGetObjectId(value);
+
+		if (list_member_oid(pending, indexid))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("column expression references index \"%s\" before it is available on the subscriber",
+							get_rel_name(indexid)),
+					 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+		return;
+	}
+
+	element = get_element_type(type);
+	kind = get_typtype(type);
+	if (OidIsValid(element))
+	{
+		ArrayIterator iter;
+		Datum		item;
+		bool		isnull;
+
+		/* Avoid walking arrays of unrelated scalars. */
+		element = getBaseType(element);
+		if (element != REGCLASSOID && get_typtype(element) == TYPTYPE_BASE &&
+			!OidIsValid(get_element_type(element)))
+			return;
+		iter = array_create_iterator(DatumGetArrayTypeP(value), 0, NULL);
+		while (array_iterate(iter, &item, &isnull))
+			if (!isnull)
+				check_index_datum(pending, element, item);
+		array_free_iterator(iter);
+	}
+	else if (kind == TYPTYPE_COMPOSITE || type == RECORDOID)
+	{
+		HeapTupleHeader row = DatumGetHeapTupleHeader(value);
+		TupleDesc	desc = lookup_rowtype_tupdesc(HeapTupleHeaderGetTypeId(row),
+												  HeapTupleHeaderGetTypMod(row));
+
+		for (int i = 0; i < desc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(desc, i);
+			Datum		field;
+			bool		isnull;
+
+			if (att->attisdropped)
+				continue;
+			field = GetAttributeByNum(row, att->attnum, &isnull);
+			if (!isnull)
+				check_index_datum(pending, att->atttypid, field);
+		}
+		ReleaseTupleDesc(desc);
+	}
+	else if (kind == TYPTYPE_RANGE || kind == TYPTYPE_MULTIRANGE)
+	{
+		MultirangeType *multi = kind == TYPTYPE_MULTIRANGE ? DatumGetMultirangeTypeP(value) : NULL;
+		TypeCacheEntry *range = multi
+			? lookup_type_cache(type, TYPECACHE_MULTIRANGE_INFO)->rngtype
+			: lookup_type_cache(type, TYPECACHE_RANGE_INFO);
+
+		for (uint32 i = 0; i < (multi ? multi->rangeCount : 1); i++)
+		{
+			RangeBound	lower;
+			RangeBound	upper;
+			bool		empty = false;
+
+			if (multi)
+				multirange_get_bounds(range, multi, i, &lower, &upper);
+			else
+				range_deserialize(range, DatumGetRangeTypeP(value), &lower, &upper, &empty);
+			if (!empty && !lower.infinite)
+				check_index_datum(pending, range->rngelemtype->type_id, lower.val);
+			if (!empty && !upper.infinite)
+				check_index_datum(pending, range->rngelemtype->type_id, upper.val);
+		}
+	}
 }
 
 /*
@@ -1166,26 +1246,9 @@ check_early_index_refs(Node *node, void *context)
 	if (IsA(node, Const))
 	{
 		Const	   *c = castNode(Const, node);
-		Oid			type;
-		Oid			element;
 
-		if (c->constisnull)
-			return false;
-		type = getBaseType(c->consttype);
-		element = get_element_type(type);
-		if (type == REGCLASSOID)
-			check_index_reference(pending, DatumGetObjectId(c->constvalue));
-		else if (OidIsValid(element) && getBaseType(element) == REGCLASSOID)
-		{
-			ArrayIterator iter = array_create_iterator(DatumGetArrayTypeP(c->constvalue), 0, NULL);
-			Datum		value;
-			bool		isnull;
-
-			while (array_iterate(iter, &value, &isnull))
-				if (!isnull)
-					check_index_reference(pending, DatumGetObjectId(value));
-			array_free_iterator(iter);
-		}
+		if (!c->constisnull)
+			check_index_datum(pending, c->consttype, c->constvalue);
 		return false;
 	}
 	return expression_tree_walker(node, check_early_index_refs, context);
