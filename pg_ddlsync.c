@@ -3906,14 +3906,8 @@ check_column_actions(List *added_or_dropped, const char *name)
 }
 
 /*
- * Classify ALTER TABLE subcommands under the A / B / C model:
- * - Set B (structural changes): validated and synchronized to subscribers
- *   (returns true via has_sync_cmd).
- * - Set C (blacklist): breaks logical replication or single-table invariants
- *   (rejected before execution).
- * - Set A (all remaining operational subcommands: reloptions/autovacuum,
- *   SET STATISTICS/STORAGE/COMPRESSION, OWNER TO, triggers/RLS toggles, etc.):
- *   allowed locally on publisher without emitting channel events.
+ * A mixed ALTER may include local operations alongside synchronized changes.
+ * Reject the whole statement if any subcommand is unsupported or unknown.
  */
 static bool
 validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
@@ -3937,9 +3931,14 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
+		/* Require an explicit decision for each new AlterTableType. */
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch-enum"
+#endif
 		switch (cmd->subtype)
 		{
-			/* ---- Set B: Synchronized structural subcommands ---- */
+			/* Synchronized structural changes. */
 			case AT_AddColumn:
 				{
 					ColumnDef  *coldef;
@@ -4092,7 +4091,53 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 				has_sync_cmd = true;
 				break;
 
-			/* ---- Set C: Blacklist breaking replication invariants ---- */
+			/* Local operations.  Core checks applicability to the relation. */
+			case AT_SetStatistics:
+			case AT_SetOptions:
+			case AT_ResetOptions:
+			case AT_SetStorage:
+			case AT_SetCompression:
+			case AT_AlterColumnGenericOptions:
+			case AT_ChangeOwner:
+			case AT_ClusterOn:
+			case AT_DropCluster:
+			case AT_SetLogged:
+			case AT_DropOids:
+			case AT_SetTableSpace:
+			case AT_SetRelOptions:
+			case AT_ResetRelOptions:
+			case AT_EnableTrig:
+			case AT_EnableAlwaysTrig:
+			case AT_EnableReplicaTrig:
+			case AT_DisableTrig:
+			case AT_EnableTrigAll:
+			case AT_DisableTrigAll:
+			case AT_EnableTrigUser:
+			case AT_DisableTrigUser:
+			case AT_EnableRule:
+			case AT_EnableAlwaysRule:
+			case AT_EnableReplicaRule:
+			case AT_DisableRule:
+			case AT_EnableRowSecurity:
+			case AT_DisableRowSecurity:
+			case AT_ForceRowSecurity:
+			case AT_NoForceRowSecurity:
+			case AT_GenericOptions:
+				break;
+
+			/* Generated internally by core, not raw ALTER TABLE actions. */
+			case AT_AddColumnToView:
+			case AT_CookedColumnDefault:
+			case AT_AddIndex:
+			case AT_ReAddIndex:
+			case AT_ReAddConstraint:
+			case AT_ReAddDomainConstraint:
+			case AT_ReAddComment:
+			case AT_ReplaceRelOptions:
+			case AT_ReAddStatistics:
+				break;
+
+			/* Unsupported or unrecognized structural changes. */
 			case AT_SetUnLogged:
 			case AT_SetAccessMethod:
 			case AT_AddInherit:
@@ -4104,13 +4149,13 @@ validate_alter_table_cmds_pre(AlterTableStmt *alter, Oid relid)
 			case AT_DetachPartitionFinalize:
 			case AT_AddIndexConstraint:
 			case AT_AlterConstraint:
+			default:
 				ereport_unsupported_managed_ddl(relid);
 				break;
-
-			/* ---- Set A: Operational / local metadata pass-through ---- */
-			default:
-				break;
 		}
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
 	}
 
 	foreach(lc, alter->cmds)

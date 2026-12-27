@@ -276,7 +276,7 @@ Object references can have opposite OID order on different nodes. Stored generat
 
 References of the same type support equality, inequality, `IN`, `= ANY` and `NULLIF(a, b) IS NOT NULL`. PostgreSQL may print `::oid` on both references in an equality test. Comparing against numeric IDs or storing the numeric result of `NULLIF(a, b)` is rejected. For a `CHECK` or index that compares against an array literal, the schema report may show `::oid[]` on one node and `::oid` on each element on another. PostgreSQL can print the same reference comparison both ways.
 
-Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local.
+Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local. A single `ALTER TABLE` can mix local settings with synchronized changes. An unsupported or unknown subcommand rejects the entire statement.
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
