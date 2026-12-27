@@ -1023,6 +1023,16 @@ contains_local_oid(Node *node, void *context)
 		ordered_values_have_references(castNode(MinMaxExpr, node)->args))
 		return true;
 
+	/* PostgreSQL represents lexicographic ordering separately from OpExpr. */
+	if (IsA(node, RowCompareExpr))
+	{
+		RowCompareExpr *row = castNode(RowCompareExpr, node);
+
+		if (ordered_values_have_references(row->largs) ||
+			ordered_values_have_references(row->rargs))
+			return true;
+	}
+
 	/* NULLIF returns oid. Only a direct null test discards that value. */
 	if (IsA(node, NullTest) && IsA(castNode(NullTest, node)->arg, NullIfExpr))
 	{

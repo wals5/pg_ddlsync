@@ -33,14 +33,15 @@ sub migrate
 
 sub rejected
 {
-	my ($key, $sql, $state) = @_;
+	my ($key, $sql, $state, $group) = @_;
+	my $id = ($group // 'REF-11') . ".$key";
 	my $events = 'SELECT count(*) FROM ddlsync.ddl_channel';
 	my $count = source($events);
 	my $before = source($state);
 	my ($rc, undef, $err) = $pub->psql('postgres', "\\set VERBOSITY verbose\n$sql");
-	ok($rc && $err =~ /0A000:.*node-local OID/, "REF-11.$key\@error") or diag($err || "accepted $sql");
-	is(source($events), $count, "REF-11.$key\@events");
-	is(source($state), $before, "REF-11.$key\@unchanged");
+	ok($rc && $err =~ /0A000:.*node-local OID/, "$id\@error") or diag($err || "accepted $sql");
+	is(source($events), $count, "$id\@events");
+	is(source($state), $before, "$id\@unchanged");
 }
 
 source(q{CREATE TABLE candidate(x wrapped, y wrapped,
@@ -60,14 +61,17 @@ for my $spec (
 	['records', 'int', 'btarraycmp(ARRAY[ROW(a)], ARRAY[ROW(b)])'],
 	['range', 'int', 'range_cmp(ref_span(a,NULL), ref_span(b,NULL))'],
 	['multirange', 'int', 'multirange_cmp(ref_spans(ref_span(a,NULL)),ref_spans(ref_span(b,NULL)))'],
+	['multi', 'bool', '(x,id) < (y,id)', 'REF-12'],
+	['arrays', 'bool', '(ARRAY[a],id) < (ARRAY[b],id)', 'REF-12'],
+	['tuples', 'bool', '(ROW(a),id) < (ROW(b),id)', 'REF-12'],
 	['domain', 'bool', 'record_lt(x::wrapped_ref, y::wrapped_ref)'],
 	['least', 'wrapped', 'least(x,y)'],
 	['sort', 'wrapped[]', 'array_sort(ARRAY[x,y])'],
 	['nested', 'bool', 'ARRAY[ROW(ARRAY[x])::bundle] < ARRAY[ROW(ARRAY[y])::bundle]'])
 {
-	my ($key, $type, $expr) = @$spec;
+	my ($key, $type, $expr, $group) = @$spec;
 	rejected($key, "ALTER TABLE items ADD bad_$key $type GENERATED ALWAYS AS ($expr) STORED",
-		"SELECT count(*) FROM pg_attribute WHERE attrelid='items'::regclass AND attname='bad_$key'");
+		"SELECT count(*) FROM pg_attribute WHERE attrelid='items'::regclass AND attname='bad_$key'", $group);
 }
 
 # Comparing the numeric fields is portable even though their containing
@@ -79,6 +83,7 @@ ALTER TABLE items
     ADD cmp int GENERATED ALWAYS AS (btrecordcmp(ROW((x).n), ROW((y).n))) STORED,
     ADD span_cmp int GENERATED ALWAYS AS
         (range_cmp(int4range((x).n,NULL),int4range((y).n,NULL))) STORED,
+    ADD pair_lt bool GENERATED ALWAYS AS (((x).n,id) < ((y).n,id+1)) STORED,
     ADD sorted amount[] GENERATED ALWAYS AS (array_sort(ARRAY[ROW((x).n)::amount,ROW((y).n)::amount])) STORED;
 SELECT ddlsync.refresh_table('items');
 INSERT INTO items(id,a,b,x,y,tag) VALUES (2,'beta','beta','(beta,2)','(beta,2)',0)});
@@ -86,6 +91,8 @@ for my $node ($pub, $sub)
 {
 	is($node->safe_psql('postgres', 'SELECT id,same,same_pair FROM items ORDER BY id'),
 		"1|f|f\n2|t|t", 'REF-11.equal@' . $node->name . ' anonymous and named equality');
+	is($node->safe_psql('postgres', 'SELECT id,pair_lt FROM items ORDER BY id'),
+		"1|f\n2|t", 'REF-12.numeric@' . $node->name . ' second field breaks the numeric tie');
 	is($node->safe_psql('postgres', 'SELECT id,cmp,span_cmp,sorted FROM items ORDER BY id'),
 		"1|1|1|{(2),(8)}\n2|0|0|{(2),(2)}", 'REF-11.numeric@' . $node->name . ' numeric comparison and sort');
 }
