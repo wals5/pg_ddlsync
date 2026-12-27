@@ -9,19 +9,34 @@ use PostgreSQL::Test::Utils;
 use Test::More ();
 use Time::HiRes qw(time usleep);
 
-our @EXPORT_OK = qw(node subscribe wait_ready wait_channel wait_payment check_payment failover_standby);
+our @EXPORT_OK = qw(node durable_node subscribe wait_ready wait_channel wait_apply_lock
+  wait_payment check_payment failover_standby);
 
 sub node
 {
-	my ($name, $sql, @options) = @_;
+	my ($name, $sql, %options) = @_;
+	my $config = delete $options{config} // '';
 	my $node = PostgreSQL::Test::Cluster->new($name);
-	$node->init(allows_streaming => 'logical', @options);
+	$node->init(allows_streaming => 'logical', %options);
 	$node->append_conf('postgresql.conf',
-		"shared_preload_libraries = 'pg_ddlsync'");
+		"shared_preload_libraries = 'pg_ddlsync'\n$config");
 	$node->start;
 	$node->safe_psql('postgres', 'CREATE EXTENSION pg_ddlsync');
 	$node->safe_psql('postgres', $sql) if defined $sql;
 	return $node;
+}
+
+# The TAP harness disables fsync. Exercise immediate stops with durable WAL.
+sub durable_node
+{
+	my ($name, $sql, %options) = @_;
+	$options{config} = q{
+fsync = on
+full_page_writes = on
+synchronous_commit = on
+wal_retrieve_retry_interval = '200ms'
+} . ($options{config} // '');
+	return node($name, $sql, %options);
 }
 
 # Build the physical link before starting logical writers. Some tests
@@ -88,6 +103,20 @@ SELECT EXISTS (
     WHERE r.application_name = '$name' AND r.state = 'streaming'
       AND a.query LIKE '%"p_ddl"%')})
 	  or die "the new sender on $name did not start streaming p_ddl";
+}
+
+# Hold the blocking lock until shutdown so the apply worker cannot race
+# past the intended statement between polling and stopping the server.
+sub wait_apply_lock
+{
+	my ($sub, $name, $table) = @_;
+	my $waiting = qq{
+SELECT pid FROM pg_locks JOIN pg_stat_subscription USING (pid)
+WHERE subname = '$name' AND worker_type = 'apply'
+  AND relation = '$table'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted};
+	$sub->poll_query_until('postgres', "SELECT EXISTS ($waiting)")
+	  or die "$name did not reach the lock on $table";
+	return $sub->safe_psql('postgres', $waiting);
 }
 
 # Poll only while a marker can still arrive. A zero timeout allows one

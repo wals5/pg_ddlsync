@@ -4,25 +4,12 @@
 # needs reconciliation, and a missing or invalid slot needs a fresh copy.
 use strict;
 use warnings FATAL => 'all';
-use PostgreSQL::Test::Cluster;
 use Test::More;
-use t::DDLSync qw(subscribe);
+use t::DDLSync qw(durable_node subscribe);
 
-my $pub = PostgreSQL::Test::Cluster->new('pub');
-my $sub = PostgreSQL::Test::Cluster->new('sub');
-for my $node ($pub, $sub)
-{
-	$node->init(allows_streaming => 'logical', extra => ['--wal-segsize=1']);
-	$node->append_conf('postgresql.conf', q{
-shared_preload_libraries = 'pg_ddlsync'
-wal_retrieve_retry_interval = '200ms'
-fsync = on
-full_page_writes = on
-synchronous_commit = on
-});
-	$node->start;
-	$node->safe_psql('postgres', 'CREATE EXTENSION pg_ddlsync');
-}
+my @init = (extra => ['--wal-segsize=1']);
+my $pub = durable_node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES', @init);
+my $sub = durable_node('sub', undef, @init);
 
 sub publish { return $pub->safe_psql('postgres', shift); }
 sub target { return $sub->safe_psql('postgres', shift); }
@@ -32,7 +19,6 @@ sub connect_target
 	subscribe($pub, $sub, 'recover', undef, 'WITH (synchronous_commit = on)');
 }
 
-publish('CREATE PUBLICATION p_biz FOR ALL TABLES');
 connect_target();
 
 my $change = 'ALTER TABLE orders ALTER COLUMN qty SET DEFAULT 42';

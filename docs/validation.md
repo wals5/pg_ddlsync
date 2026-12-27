@@ -20,6 +20,17 @@ make -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 1" \
 
 For the four-node test, search `tmp_check/log/regress_log_001_basic` for `four nodes`. Each entry measures the interval since the previous entry. A new value in the shared dictionary marks each completed group of operations. The cascade entries separate work before the marker from delivery to B, C and, when required, D. They identify the calling line. Intervals of at least one second also appear in CI output. This is a diagnostic threshold only.
 
+## Crash recovery
+
+The ten [P0 crash cases](../TEST_MATRIX.md#crash-recovery-on-the-original-nodes) run in the routine suite. To repeat just these cases, run
+
+```sh
+make -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 3" \
+  PROVE_TESTS="t/086_crash_recovery.pl t/087_crash_cascade.pl t/088_crash_decoding.pl"
+```
+
+These tests enable fsync, full-page writes and synchronous commit. They stop PostgreSQL in immediate mode and restart the same data directory. The direct and cascade tests locate the blocked apply worker before stopping it. The decoding test checks for a durable commit awaiting feedback and an open transaction with a spill file. Standby promotion is covered separately by REC-11 through REC-15 and REC-17 through REC-18.
+
 ## Reproducible migration sequences
 
 `t/078_migration_sequences.pl` runs 16 steps each for seeds 19 and 97. Each step uses the columns of a native PostgreSQL temporary table to choose legal DDL, including reuse of dropped column names. The test runs the same transaction on the publisher. After a marker reaches the subscriber it compares both schemas and all rows with the temporary table, including after rollback and rollback to a savepoint.
@@ -76,8 +87,8 @@ Rehearse on copies of the deployment with representative tables and data. A dump
 1. Record the source and destination PostgreSQL versions, extension build identifiers, SQL extension versions and configuration on each node. Inventory the registered tables by qualified name, publications, subscriptions, expected slot names and sequence positions.
 2. Stop migrations and application writes. Wait for a committed marker on every intended destination and drain the registration and DDL backlog. Save the [status and schema reports](operations.md#check-one-node) and representative rows, including stored generated values, historical backfills and sequence-generated IDs.
 3. Prepare a tested restore point. For a PostgreSQL major upgrade, verify extension availability on the target release and run the target release's `pg_upgrade --check` using the planned source and destination configuration. Review that release's logical replication upgrade prerequisites. Stop if a required slot or subscription cannot be preserved or reconstructed from a verified snapshot.
-4. Install compatible extension binaries on all nodes and restart with the extension preloaded. This repository ships SQL version 1.0. Run an SQL extension update only when the target distribution supplies an applicable update path.
-5. Before allowing writes, compare the registrations, schemas, rows and sequence positions to the baseline. Verify the expected outgoing slots, incoming subscriptions, READY mappings and replication progress on each hop. Resolve any missing WAL or registration before resuming.
+4. Once every hop has drained, disable the affected subscriptions. Stop downstream nodes before their publishers to avoid disconnects on subscriptions with `disable_on_error`. Install compatible extension binaries on all nodes and restart with the extension preloaded. This repository ships SQL version 1.0. Run an SQL extension update only when the target distribution supplies an applicable update path.
+5. Re-enable the subscriptions that were active before the upgrade. Before allowing writes, compare the registrations, schemas, rows and sequence positions to the baseline. Verify the expected outgoing slots, incoming subscriptions, READY mappings and replication progress on each hop. Resolve any missing WAL or registration before resuming.
 6. In the rehearsal, migrate a representative table with a constant default, insert a row using that default and update an existing row. Verify the backfill, new values, index validity and next sequence-generated key on each intended destination. Check that apply errors and missing updates did not increase. Practice restoring the previous build and data from the restore point if any check fails.
 
 ## Compare PostgreSQL regression syntax
