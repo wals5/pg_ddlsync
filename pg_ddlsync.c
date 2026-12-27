@@ -86,6 +86,7 @@
 #include "utils/guc.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
+#include "utils/multirangetypes.h"
 #include "utils/pg_locale.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
@@ -181,6 +182,12 @@ typedef struct PublicationRoute
 	List	   *names;
 } PublicationRoute;
 
+typedef struct RebuildInfo
+{
+	List	   *checks;
+	List	   *indexes;
+} RebuildInfo;
+
 typedef struct AlterTablePreInfo
 {
 	TupleDesc	desc;
@@ -189,6 +196,7 @@ typedef struct AlterTablePreInfo
 	List	   *connames;
 	List	   *unvalidated;
 	List	   *implicit_drops;
+	RebuildInfo *rebuild;
 } AlterTablePreInfo;
 
 /*
@@ -940,6 +948,21 @@ is_reference_array(Oid type)
 	return OidIsValid(element) && is_oid_alias(element);
 }
 
+/* A numeric cast in either direction loses the name used by logical apply. */
+static bool
+numeric_reference_cast(Oid from, Oid to)
+{
+	Oid			number;
+
+	if (is_oid_alias(from))
+		number = getBaseType(to);
+	else if (is_oid_alias(to))
+		number = getBaseType(from);
+	else
+		return false;
+	return number == OIDOID || number == INT2OID || number == INT4OID || number == INT8OID;
+}
+
 /* Both operators and direct function calls can order array elements. */
 static bool
 orders_reference_array(Oid fn, List *args)
@@ -1006,12 +1029,9 @@ contains_local_oid(Node *node, void *context)
 	}
 	else if (IsA(node, CoerceToDomain) || IsA(node, RelabelType))
 	{
-		Oid			base = getBaseType(exprType(node));
-
-		if (base == INT4OID || base == OIDOID)
-			arg = IsA(node, CoerceToDomain)
-				? (Node *) castNode(CoerceToDomain, node)->arg
-				: (Node *) castNode(RelabelType, node)->arg;
+		arg = IsA(node, CoerceToDomain)
+			? (Node *) castNode(CoerceToDomain, node)->arg
+			: (Node *) castNode(RelabelType, node)->arg;
 	}
 	else if (IsA(node, FuncExpr))
 	{
@@ -1019,7 +1039,8 @@ contains_local_oid(Node *node, void *context)
 
 		fn = func->funcid;
 		args = func->args;
-		if (fn == F_INT8_OID)
+		if (fn == F_INT8_OID ||
+			(func->funcformat != COERCE_EXPLICIT_CALL && list_length(args) == 1))
 			arg = linitial(args);
 	}
 
@@ -1060,7 +1081,7 @@ contains_local_oid(Node *node, void *context)
 		}
 	}
 
-	if (arg && is_oid_alias(exprType(arg)))
+	if (arg && numeric_reference_cast(exprType(arg), exprType(node)))
 		return true;
 	return expression_tree_walker(node, contains_local_oid, context);
 }
@@ -1130,18 +1151,97 @@ check_local_oid(Relation rel, Form_pg_attribute att, Node *expr, bool deparse)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("pg_ddlsync cannot compute column \"%s\" from a node-local OID",
 						NameStr(att->attname)),
-				 errhint("Use a stable key instead of tableoid or the numeric value of an object reference.")));
+				 errhint("Use a stable key or refer to objects by name.")));
 }
 
+/*
+ * A constant is one node even when its value contains nested references.
+ * Inspect the typed values before deparsing can bind a reused index name to
+ * a different object on the subscriber.
+ */
 static void
-check_index_reference(List *pending, Oid indexid)
+check_index_datum(List *pending, Oid type, Datum value)
 {
-	if (list_member_oid(pending, indexid))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("column expression references index \"%s\" before it is available on the subscriber",
-						get_rel_name(indexid)),
-				 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+	Oid			element;
+	char		kind;
+
+	check_stack_depth();
+	type = getBaseType(type);
+	if (type == REGCLASSOID)
+	{
+		Oid			indexid = DatumGetObjectId(value);
+
+		if (list_member_oid(pending, indexid))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("column expression references index \"%s\" before it is available on the subscriber",
+							get_rel_name(indexid)),
+					 errhint("Define the expression in a separate ALTER TABLE after the index is in place.")));
+		return;
+	}
+
+	element = get_element_type(type);
+	kind = get_typtype(type);
+	if (OidIsValid(element))
+	{
+		ArrayIterator iter;
+		Datum		item;
+		bool		isnull;
+
+		/* Avoid walking arrays of unrelated scalars. */
+		element = getBaseType(element);
+		if (element != REGCLASSOID && get_typtype(element) == TYPTYPE_BASE &&
+			!OidIsValid(get_element_type(element)))
+			return;
+		iter = array_create_iterator(DatumGetArrayTypeP(value), 0, NULL);
+		while (array_iterate(iter, &item, &isnull))
+			if (!isnull)
+				check_index_datum(pending, element, item);
+		array_free_iterator(iter);
+	}
+	else if (kind == TYPTYPE_COMPOSITE || type == RECORDOID)
+	{
+		HeapTupleHeader row = DatumGetHeapTupleHeader(value);
+		TupleDesc	desc = lookup_rowtype_tupdesc(HeapTupleHeaderGetTypeId(row),
+												  HeapTupleHeaderGetTypMod(row));
+
+		for (int i = 0; i < desc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(desc, i);
+			Datum		field;
+			bool		isnull;
+
+			if (att->attisdropped)
+				continue;
+			field = GetAttributeByNum(row, att->attnum, &isnull);
+			if (!isnull)
+				check_index_datum(pending, att->atttypid, field);
+		}
+		ReleaseTupleDesc(desc);
+	}
+	else if (kind == TYPTYPE_RANGE || kind == TYPTYPE_MULTIRANGE)
+	{
+		MultirangeType *multi = kind == TYPTYPE_MULTIRANGE ? DatumGetMultirangeTypeP(value) : NULL;
+		TypeCacheEntry *range = multi
+			? lookup_type_cache(type, TYPECACHE_MULTIRANGE_INFO)->rngtype
+			: lookup_type_cache(type, TYPECACHE_RANGE_INFO);
+
+		for (uint32 i = 0; i < (multi ? multi->rangeCount : 1); i++)
+		{
+			RangeBound	lower;
+			RangeBound	upper;
+			bool		empty = false;
+
+			if (multi)
+				multirange_get_bounds(range, multi, i, &lower, &upper);
+			else
+				range_deserialize(range, DatumGetRangeTypeP(value), &lower, &upper, &empty);
+			if (!empty && !lower.infinite)
+				check_index_datum(pending, range->rngelemtype->type_id, lower.val);
+			if (!empty && !upper.infinite)
+				check_index_datum(pending, range->rngelemtype->type_id, upper.val);
+		}
+	}
 }
 
 /*
@@ -1159,26 +1259,9 @@ check_early_index_refs(Node *node, void *context)
 	if (IsA(node, Const))
 	{
 		Const	   *c = castNode(Const, node);
-		Oid			type;
-		Oid			element;
 
-		if (c->constisnull)
-			return false;
-		type = getBaseType(c->consttype);
-		element = get_element_type(type);
-		if (type == REGCLASSOID)
-			check_index_reference(pending, DatumGetObjectId(c->constvalue));
-		else if (OidIsValid(element) && getBaseType(element) == REGCLASSOID)
-		{
-			ArrayIterator iter = array_create_iterator(DatumGetArrayTypeP(c->constvalue), 0, NULL);
-			Datum		value;
-			bool		isnull;
-
-			while (array_iterate(iter, &value, &isnull))
-				if (!isnull)
-					check_index_reference(pending, DatumGetObjectId(value));
-			array_free_iterator(iter);
-		}
+		if (!c->constisnull)
+			check_index_datum(pending, c->consttype, c->constvalue);
 		return false;
 	}
 	return expression_tree_walker(node, check_early_index_refs, context);
@@ -2266,9 +2349,12 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd, Oid typid)
 		cmd->def = (Node *) lappend(options, makeDefElem("restart", NULL, -1));
 }
 
-static void
+static void check_column_rewrites(Relation rel, TupleDesc old_desc);
+
+static TupleDesc
 prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 {
+	TupleDesc	before = NULL;
 	List	   *types = NIL;
 
 	foreach_node(AlterTableCmd, cmd, alter->cmds)
@@ -2279,6 +2365,13 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 		{
 			ColumnDef  *def = castNode(ColumnDef, cmd->def);
 
+			if (!before)
+			{
+				Relation	rel = table_open(relid, NoLock);
+
+				before = CreateTupleDescCopy(RelationGetDescr(rel));
+				table_close(rel, NoLock);
+			}
 			typid = typenameTypeId(NULL, def->typeName);
 			if (typid >= FirstUnpinnedObjectId)
 				types = list_append_unique_oid(types, typid);
@@ -2290,29 +2383,74 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 	/* An ALTER with no publisher enums has no following check event. */
 	if (types)
 		list_free(expand_type_dependencies(types, 0, NULL));
+	return before;
 }
 
 /*
- * ALTER TYPE and SET EXPRESSION rebuild dependent indexes and constraints.
- * A different overload can introduce a domain absent from the old tree.
+ * ALTER TYPE and SET EXPRESSION replace dependent CHECKs and indexes.
+ * Compare OIDs under AccessExclusiveLock so we also catch whole-row
+ * references with no pg_depend entry for the changed column.
  */
-static List *
-queue_rebuilt_types(List *types, Oid relid, AttrNumber attnum)
+static RebuildInfo *
+capture_rebuild(Oid relid, List *cmds)
 {
-	SysScanDesc scan = begin_column_dependencies(relid, attnum);
+	foreach_node(AlterTableCmd, cmd, cmds)
+	{
+		if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
+		{
+			Relation	rel = table_open(relid, NoLock);
+			RebuildInfo *before = palloc0(sizeof(RebuildInfo));
+			SysScanDesc scan = begin_constraint_scan(relid);
+			HeapTuple	tup;
+
+			while (HeapTupleIsValid(tup = systable_getnext(scan)))
+			{
+				Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+
+				if (con->contype == CONSTRAINT_CHECK)
+					before->checks = lappend_oid(before->checks, con->oid);
+			}
+			end_catalog_scan(scan);
+			before->indexes = RelationGetIndexList(rel);
+			table_close(rel, NoLock);
+			return before;
+		}
+	}
+	return NULL;
+}
+
+/* Replay must also follow domain dependencies even without an enum event. */
+static void
+check_rebuilt_expressions(Oid relid, RebuildInfo *before, bool replay)
+{
+	Relation	rel = table_open(relid, NoLock);
+	SysScanDesc scan = begin_constraint_scan(relid);
 	HeapTuple	tup;
+	List	   *types = NIL;
+	List	   *indexes;
 
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
-		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
-		if (dep->classid == AttrDefaultRelationId ||
-			dep->classid == ConstraintRelationId ||
-			(dep->classid == RelationRelationId && get_rel_relkind(dep->objid) == RELKIND_INDEX))
-			types = queue_expression_types(types, dep->classid, dep->objid);
+		if (con->contype != CONSTRAINT_CHECK || list_member_oid(before->checks, con->oid))
+			continue;
+		check_constraint_expression(tup);
+		if (replay)
+			types = queue_expression_types(types, ConstraintRelationId, con->oid);
 	}
 	end_catalog_scan(scan);
-	return types;
+
+	indexes = list_difference_oid(RelationGetIndexList(rel), before->indexes);
+	foreach_oid(idxoid, indexes)
+	{
+		if (check_published_index(idxoid, get_namespace_name(RelationGetNamespace(rel)),
+								  RelationGetRelationName(rel)) && replay)
+			types = queue_expression_types(types, RelationRelationId, idxoid);
+	}
+	table_close(rel, NoLock);
+	if (types)
+		list_free(expand_type_dependencies(types, 0, NULL));
 }
 
 /*
@@ -2357,9 +2495,8 @@ check_replay_expressions(Oid relid, Node *stmt)
 					types = queue_expression_types(types, ConstraintRelationId,
 												   get_relation_constraint_oid(relid, name, false));
 			}
-			else if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
-				types = queue_rebuilt_types(types, relid, get_attnum(relid, name));
-			else if (cmd->subtype == AT_AddColumn ||
+			else if (cmd->subtype == AT_AddColumn || cmd->subtype == AT_SetExpression ||
+					 cmd->subtype == AT_AlterColumnType ||
 					 (cmd->subtype == AT_ColumnDefault && cmd->def))
 			{
 				Oid			def;
@@ -2587,6 +2724,8 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 	{
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
+		RebuildInfo *before = NULL;
+		TupleDesc	old_desc = NULL;
 		Oid			relid;
 
 		if (list_length(stmts) != 1)
@@ -2598,8 +2737,23 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
-			prepare_replay_alter(relid, castNode(AlterTableStmt, raw->stmt));
+		{
+			AlterTableStmt *alter = castNode(AlterTableStmt, raw->stmt);
+
+			old_desc = prepare_replay_alter(relid, alter);
+			before = capture_rebuild(relid, alter->cmds);
+		}
 		run_replay_ddl(raw, event->sql);
+		if (old_desc)
+		{
+			/* Only the subscriber may have rows requiring a backfill. */
+			Relation	rel = table_open(relid, NoLock);
+
+			check_column_rewrites(rel, old_desc);
+			table_close(rel, NoLock);
+		}
+		if (before)
+			check_rebuilt_expressions(relid, before, true);
 		check_replay_expressions(relid, raw->stmt);
 
 		if (event->op == DDL_DROP_TABLE)
@@ -3881,6 +4035,7 @@ capture_alter_pre_info(Oid relid, List *cmds)
 			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
 	}
 	capture_constraints(relid, cmds, info);
+	info->rebuild = capture_rebuild(relid, cmds);
 	table_close(rel, AccessShareLock);
 	return info;
 }
@@ -3994,6 +4149,27 @@ collect_index_attachments(Relation rel, List *cmds, List **attached, List **rema
 }
 
 static void
+check_column_rewrites(Relation rel, TupleDesc old_desc)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	int			ncols = 0;
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		check_column_rewrite(rel, old_desc, att);
+		ncols++;
+	}
+	if (ncols == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("zero-column tables are not supported by pg_ddlsync")));
+}
+
+static void
 finish_alter_table(DDLCommand *command)
 {
 	AlterTableStmt *alter = castNode(AlterTableStmt, command->stmt);
@@ -4016,25 +4192,13 @@ finish_alter_table(DDLCommand *command)
 	ListCell   *lc;
 	SysScanDesc scan;
 	HeapTuple	tup;
-	int			ncols = 0;
-	int			i;
 
 	if (desc->constr && desc->constr->has_generated_stored)
 		(void) relation_pubnames(relid, true);
 
-	for (i = 0; i < desc->natts; i++)
-	{
-		Form_pg_attribute att = TupleDescAttr(desc, i);
-
-		if (att->attisdropped)
-			continue;
-		check_column_rewrite(rel, pre->desc, att);
-		ncols++;
-	}
-	if (ncols == 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("zero-column tables are not supported by pg_ddlsync")));
+	check_column_rewrites(rel, pre->desc);
+	if (pre->rebuild)
+		check_rebuilt_expressions(relid, pre->rebuild, false);
 
 	renamed_indexes = collect_index_attachments(rel, alter->cmds, &attached_cons, &remaining);
 

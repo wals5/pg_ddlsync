@@ -181,18 +181,30 @@ CREATE DOMAIN mapped_ref AS regclass;
 CREATE FUNCTION mapped(x integer) RETURNS regclass LANGUAGE SQL IMMUTABLE
     RETURN CASE WHEN x=0 THEN NULL ELSE 'alpha'::regclass END;
 CREATE FUNCTION mapped(x bigint) RETURNS mapped_ref LANGUAGE SQL IMMUTABLE
-    RETURN CASE WHEN x=0 THEN NULL ELSE 'alpha'::regclass END};
+    RETURN CASE WHEN x=0 THEN NULL ELSE 'alpha'::regclass END;
+CREATE FUNCTION mapped(x integer, y integer) RETURNS regclass LANGUAGE SQL IMMUTABLE
+    RETURN CASE WHEN x+y=0 THEN NULL ELSE 'alpha'::regclass END;
+CREATE FUNCTION mapped(x bigint, y bigint) RETURNS mapped_ref LANGUAGE SQL IMMUTABLE
+    RETURN CASE WHEN x+y=0 THEN NULL ELSE 'alpha'::regclass END};
 source($functions);
 target($functions);
-for my $key (qw(check index partial generated))
+
+# Change both inputs of a shared expression in either order, keeping the
+# expression itself fixed so only the order of the TYPE clauses varies.
+my @rules = qw(check index partial);
+for my $case (@rules, 'generated', map { ("$_-vw", "$_-wv") } @rules)
 {
-	my $label = "DEP-09.$key";
-	my $table = "rebuilt_$key";
+	my ($key, $pair) = split /-/, $case;
+	my $label = $pair ? "DEP-10.$case" : "DEP-09.$key";
+	my $name = $key . ($pair ? "_$pair" : '');
+	my $table = "rebuilt_$name";
 	my $generated = $key eq 'generated';
 	my $columns = $generated ? 'x int, v bigint GENERATED ALWAYS AS (x) STORED' : 'v int';
-	my $rule = $key eq 'check' ? "ALTER TABLE $table ADD CHECK (v=0 OR mapped(v) IS NOT NULL)"
-	  : $key eq 'partial' ? "CREATE INDEX on_$key ON $table(id) WHERE mapped(v) IS NOT NULL"
-	  : "CREATE INDEX on_$key ON $table(mapped(v))";
+	$columns .= ', w int DEFAULT 0' if $pair;
+	my $expr = $pair ? 'mapped(v, w)' : 'mapped(v)';
+	my $rule = $key eq 'check' ? "ALTER TABLE $table ADD CHECK (v=0 OR $expr IS NOT NULL)"
+	  : $key eq 'partial' ? "CREATE INDEX on_$name ON $table(id) WHERE $expr IS NOT NULL"
+	  : "CREATE INDEX on_$name ON $table($expr)";
 	source(qq{
 CREATE TABLE $table(id int PRIMARY KEY, $columns);
 SELECT ddlsync.register_table('$table');
@@ -200,11 +212,12 @@ $rule;
 INSERT INTO $table VALUES (1,0)});
 	$a->wait_for_catchup('sales');
 	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
-	my $type = $generated ? 'bigint' : 'integer';
+	my $type = $generated ? 'bigint' : $pair ? 'integer,integer' : 'integer';
 	my $original = target($schema);
 	like($original, qr/"function public\.mapped\($type\)"/, "$label\@before");
-	my $change = $generated ? 'SET EXPRESSION AS (x*2)' : 'TYPE bigint';
-	my $ddl = "ALTER TABLE $table ALTER v $change";
+	my $change = $generated ? 'ALTER v SET EXPRESSION AS (x*2)'
+	  : join ', ', map { "ALTER COLUMN $_ TYPE bigint" } split //, ($pair // 'v');
+	my $ddl = "ALTER TABLE $table $change";
 	my $count = source($events);
 	source("ALTER DOMAIN mapped_ref ADD $order");
 	my ($failed, undef, $reason) = $a->psql('postgres', "\\set VERBOSITY verbose\n$ddl");
@@ -222,10 +235,64 @@ INSERT INTO $table VALUES (1,0)});
 		check_payment($b, 'sales', $marker, 'DEP-09.generated@unrelated');
 	}
 	my $after = retry_change($label, $table, 'mapped_ref', $ddl);
-	like($after, qr/"function public\.mapped\(bigint\)".*RETURNS public\.mapped_ref/, "$label\@overload");
+	if ($pair)
+	{
+		is(source(qq{SELECT ddl_sql FROM ddlsync.ddl_channel
+WHERE table_name='$table' AND op_type='ddl' AND ddl_sql LIKE '% TYPE %'}),
+			"ALTER TABLE ONLY public.$table $change", "$label\@grouped");
+	}
+	my $resolved = $pair ? 'bigint,bigint' : 'bigint';
+	like($after, qr/"function public\.mapped\($resolved\)".*RETURNS public\.mapped_ref/, "$label\@overload");
+	my $values = $pair ? '3000000000,4000000000' : '1';
+	source("INSERT INTO $table VALUES (2,$values)");
+	$a->wait_for_catchup('sales');
+	my $rows = $pair ? "1|0|0\n2|3000000000|4000000000" : $generated ? "1|0|0\n2|1|2" : "1|0\n2|1";
+	is(target("TABLE $table ORDER BY id"), $rows, "$label\@rows");
+}
+
+# A whole-row reference can read either generated column without naming
+# it. Keep v zero on the existing row so a missed check would surface only
+# on the next write. Changing w also gives a visible backfill on retry.
+my $row_function = q{
+CREATE FUNCTION mapped_row(r anyelement) RETURNS mapped_ref LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN RETURN CASE WHEN r.v=0 THEN NULL ELSE 'public.alpha'::regclass END; END $$};
+source($row_function);
+target($row_function);
+for my $key ('unrelated', @rules)
+{
+	my $label = "DEP-11.$key";
+	my $table = "whole_$key";
+	my $expr = "mapped_row($table.*)";
+	my $rule = $key eq 'unrelated' ? qq{
+CREATE INDEX ON $table(mapped(x::bigint));
+ALTER TABLE $table ADD CHECK (x=0 OR mapped(x::bigint) IS NOT NULL)}
+	  : $key eq 'check' ? "ALTER TABLE $table ADD CHECK (id=1 OR $expr IS NOT NULL)"
+	  : $key eq 'partial' ? "CREATE INDEX ON $table(id) WHERE $expr IS NOT NULL"
+	  : "CREATE INDEX ON $table($expr)";
+	source(qq{
+CREATE TABLE $table(id int PRIMARY KEY, x int,
+    v int GENERATED ALWAYS AS (x) STORED, w int GENERATED ALWAYS AS (x) STORED);
+SELECT ddlsync.register_table('$table');
+$rule;
+INSERT INTO $table VALUES (1,0)});
+	$a->wait_for_catchup('sales');
+	target("ALTER DOMAIN mapped_ref ADD $order");
+	my $ddl = "ALTER TABLE $table ALTER v SET EXPRESSION AS (x*2), ALTER w SET EXPRESSION AS (x+7)";
+	if ($key eq 'unrelated')
+	{
+		++$marker;
+		source("BEGIN; INSERT INTO payments VALUES ($marker); $ddl; COMMIT");
+		check_payment($b, 'sales', $marker, "$label\@progress");
+		target('ALTER DOMAIN mapped_ref DROP CONSTRAINT earlier');
+	}
+	else
+	{
+		my $after = retry_change($label, $table, 'mapped_ref', $ddl);
+		like($after, qr/public\.mapped_row\($table\.\*\)/, "$label\@dependency");
+	}
 	source("INSERT INTO $table VALUES (2,1)");
 	$a->wait_for_catchup('sales');
-	is(target("TABLE $table ORDER BY id"), $generated ? "1|0|0\n2|1|2" : "1|0\n2|1", "$label\@rows");
+	is(target("TABLE $table ORDER BY id"), "1|0|0|7\n2|1|2|8", "$label\@rows");
 }
 
 $b->stop;
