@@ -756,6 +756,11 @@ push_ddlsync_sql_settings(void)
 {
 	int			nestlevel = push_ddlsync_search_path();
 
+	/* array_out emits unquoted NULL for null elements even with array_nulls off. */
+	if (!Array_nulls)
+		(void) set_config_option("array_nulls", "on",
+								 PGC_USERSET, PGC_S_SESSION,
+								 GUC_ACTION_SAVE, true, 0, false);
 	if (DateStyle != USE_ISO_DATES || DateOrder != DATEORDER_YMD)
 		(void) set_config_option("DateStyle", "ISO, YMD",
 								 PGC_USERSET, PGC_S_SESSION,
