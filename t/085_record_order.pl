@@ -93,6 +93,9 @@ for my $spec (
 	['named', 'int', 'btrecordcmp(wrap(z=>1,v=>a),wrap(z=>1,v=>b))', 'REF-16'],
 	['omitted', 'int', 'btrecordcmp(wrap(v=>a),wrap(v=>b))', 'REF-16'],
 	['unknown', 'int', 'btrecordcmp(mystery(a),mystery(b))', 'REF-15'],
+	['scalar', 'int', 'width_bucket(a,ARRAY[b])', 'REF-17'],
+	['row', 'int', 'width_bucket(ROW(a),ARRAY[ROW(b)])', 'REF-17'],
+	['composite', 'int', 'width_bucket(x,ARRAY[y])', 'REF-17'],
 	['domain', 'bool', 'record_lt(x::wrapped_ref, y::wrapped_ref)'],
 	['least', 'wrapped', 'least(x,y)'],
 	['sort', 'wrapped[]', 'array_sort(ARRAY[x,y])'],
@@ -117,6 +120,7 @@ ALTER TABLE items
     ADD choice int GENERATED ALWAYS AS
         (btrecordcmp(CASE WHEN record_eq(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(1))) STORED,
     ADD poly int GENERATED ALWAYS AS (btrecordcmp(wrap(z=>1,v=>(x).n),wrap(v=>(y).n))) STORED,
+    ADD bucket int GENERATED ALWAYS AS (width_bucket((x).n,ARRAY[3,6])) STORED,
     ADD outrank int GENERATED ALWAYS AS (btrecordcmp(recint(a),recint(b))) STORED,
     ADD sorted amount[] GENERATED ALWAYS AS (array_sort(ARRAY[ROW((x).n)::amount,ROW((y).n)::amount])) STORED;
 SELECT ddlsync.refresh_table('items');
@@ -133,6 +137,8 @@ for my $node ($pub, $sub)
 		"1|1\n2|0", 'REF-14.numeric@' . $node->name . ' CASE compares numeric record results');
 	is($node->safe_psql('postgres', 'SELECT id,poly FROM items ORDER BY id'),
 		"1|1\n2|0", 'REF-16.numeric@' . $node->name . ' numeric OUT with reordered and omitted inputs');
+	is($node->safe_psql('postgres', 'SELECT id,bucket FROM items ORDER BY id'),
+		"1|2\n2|0", 'REF-17.numeric@' . $node->name . ' thresholds compare numeric fields only');
 	is($node->safe_psql('postgres', 'SELECT id,outrank FROM items ORDER BY id'),
 		"1|-1\n2|0", 'REF-15.numeric@' . $node->name . ' numeric OUT fields with a regclass input');
 	is($node->safe_psql('postgres', 'SELECT id,cmp,span_cmp,sorted FROM items ORDER BY id'),

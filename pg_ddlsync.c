@@ -1006,6 +1006,7 @@ orders_references(Node *node, Oid fn, List *args)
 		case F_ARRAY_GT:
 		case F_ARRAY_GE:
 		case F_BTARRAYCMP:
+		case F_WIDTH_BUCKET_ANYCOMPATIBLE_ANYCOMPATIBLEARRAY:
 		case F_ARRAY_LARGER:
 		case F_ARRAY_SMALLER:
 		case F_ARRAY_SORT_ANYARRAY:
