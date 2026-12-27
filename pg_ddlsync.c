@@ -948,6 +948,21 @@ is_reference_array(Oid type)
 	return OidIsValid(element) && is_oid_alias(element);
 }
 
+/* A numeric cast in either direction loses the name used by logical apply. */
+static bool
+numeric_reference_cast(Oid from, Oid to)
+{
+	Oid			number;
+
+	if (is_oid_alias(from))
+		number = getBaseType(to);
+	else if (is_oid_alias(to))
+		number = getBaseType(from);
+	else
+		return false;
+	return number == OIDOID || number == INT2OID || number == INT4OID || number == INT8OID;
+}
+
 /* Both operators and direct function calls can order array elements. */
 static bool
 orders_reference_array(Oid fn, List *args)
@@ -1014,12 +1029,9 @@ contains_local_oid(Node *node, void *context)
 	}
 	else if (IsA(node, CoerceToDomain) || IsA(node, RelabelType))
 	{
-		Oid			base = getBaseType(exprType(node));
-
-		if (base == INT4OID || base == OIDOID)
-			arg = IsA(node, CoerceToDomain)
-				? (Node *) castNode(CoerceToDomain, node)->arg
-				: (Node *) castNode(RelabelType, node)->arg;
+		arg = IsA(node, CoerceToDomain)
+			? (Node *) castNode(CoerceToDomain, node)->arg
+			: (Node *) castNode(RelabelType, node)->arg;
 	}
 	else if (IsA(node, FuncExpr))
 	{
@@ -1027,7 +1039,8 @@ contains_local_oid(Node *node, void *context)
 
 		fn = func->funcid;
 		args = func->args;
-		if (fn == F_INT8_OID)
+		if (fn == F_INT8_OID ||
+			(func->funcformat != COERCE_EXPLICIT_CALL && list_length(args) == 1))
 			arg = linitial(args);
 	}
 
@@ -1068,7 +1081,7 @@ contains_local_oid(Node *node, void *context)
 		}
 	}
 
-	if (arg && is_oid_alias(exprType(arg)))
+	if (arg && numeric_reference_cast(exprType(arg), exprType(node)))
 		return true;
 	return expression_tree_walker(node, contains_local_oid, context);
 }
@@ -1138,7 +1151,7 @@ check_local_oid(Relation rel, Form_pg_attribute att, Node *expr, bool deparse)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("pg_ddlsync cannot compute column \"%s\" from a node-local OID",
 						NameStr(att->attname)),
-				 errhint("Use a stable key instead of tableoid or the numeric value of an object reference.")));
+				 errhint("Use a stable key or refer to objects by name.")));
 }
 
 /*
@@ -2336,9 +2349,12 @@ adjust_identity_bounds(Oid relid, AlterTableCmd *cmd, Oid typid)
 		cmd->def = (Node *) lappend(options, makeDefElem("restart", NULL, -1));
 }
 
-static void
+static void check_column_rewrites(Relation rel, TupleDesc old_desc);
+
+static TupleDesc
 prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 {
+	TupleDesc	before = NULL;
 	List	   *types = NIL;
 
 	foreach_node(AlterTableCmd, cmd, alter->cmds)
@@ -2349,6 +2365,13 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 		{
 			ColumnDef  *def = castNode(ColumnDef, cmd->def);
 
+			if (!before)
+			{
+				Relation	rel = table_open(relid, NoLock);
+
+				before = CreateTupleDescCopy(RelationGetDescr(rel));
+				table_close(rel, NoLock);
+			}
 			typid = typenameTypeId(NULL, def->typeName);
 			if (typid >= FirstUnpinnedObjectId)
 				types = list_append_unique_oid(types, typid);
@@ -2360,6 +2383,7 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 	/* An ALTER with no publisher enums has no following check event. */
 	if (types)
 		list_free(expand_type_dependencies(types, 0, NULL));
+	return before;
 }
 
 /*
@@ -2701,6 +2725,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
 		RebuildInfo *before = NULL;
+		TupleDesc	old_desc = NULL;
 		Oid			relid;
 
 		if (list_length(stmts) != 1)
@@ -2715,10 +2740,18 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		{
 			AlterTableStmt *alter = castNode(AlterTableStmt, raw->stmt);
 
-			prepare_replay_alter(relid, alter);
+			old_desc = prepare_replay_alter(relid, alter);
 			before = capture_rebuild(relid, alter->cmds);
 		}
 		run_replay_ddl(raw, event->sql);
+		if (old_desc)
+		{
+			/* Only the subscriber may have rows requiring a backfill. */
+			Relation	rel = table_open(relid, NoLock);
+
+			check_column_rewrites(rel, old_desc);
+			table_close(rel, NoLock);
+		}
 		if (before)
 			check_rebuilt_expressions(relid, before, true);
 		check_replay_expressions(relid, raw->stmt);
@@ -4116,6 +4149,27 @@ collect_index_attachments(Relation rel, List *cmds, List **attached, List **rema
 }
 
 static void
+check_column_rewrites(Relation rel, TupleDesc old_desc)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	int			ncols = 0;
+
+	for (int i = 0; i < desc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		check_column_rewrite(rel, old_desc, att);
+		ncols++;
+	}
+	if (ncols == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("zero-column tables are not supported by pg_ddlsync")));
+}
+
+static void
 finish_alter_table(DDLCommand *command)
 {
 	AlterTableStmt *alter = castNode(AlterTableStmt, command->stmt);
@@ -4138,26 +4192,11 @@ finish_alter_table(DDLCommand *command)
 	ListCell   *lc;
 	SysScanDesc scan;
 	HeapTuple	tup;
-	int			ncols = 0;
-	int			i;
 
 	if (desc->constr && desc->constr->has_generated_stored)
 		(void) relation_pubnames(relid, true);
 
-	for (i = 0; i < desc->natts; i++)
-	{
-		Form_pg_attribute att = TupleDescAttr(desc, i);
-
-		if (att->attisdropped)
-			continue;
-		check_column_rewrite(rel, pre->desc, att);
-		ncols++;
-	}
-	if (ncols == 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("zero-column tables are not supported by pg_ddlsync")));
-
+	check_column_rewrites(rel, pre->desc);
 	if (pre->rebuild)
 		check_rebuilt_expressions(relid, pre->rebuild, false);
 
