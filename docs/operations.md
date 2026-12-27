@@ -227,13 +227,13 @@ Owned sequences must be logged before registration. When adding an identity to a
 
 A table created with `LIKE ... INCLUDING DEFAULTS` or `INCLUDING ALL` can still reference the template's `serial` sequence. Create that sequence under the same qualified name on every subscriber before registering the copy.
 
-The [schema report](#compare-definitions) compares the identity mode, start, increment, minimum, maximum, cache and cycle settings. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
+The [schema report](#compare-definitions) shows the identity mode, qualified sequence name, start, increment, minimum, maximum, cache and cycle settings for each identity column. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
 
 Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound, including one imposed by narrowing the column type, excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
 
 ### Switch writers on PostgreSQL 19
 
-Keep the subscriber free of local writes. PostgreSQL copies sequence counters on request. After **each** copy, use the [subscription query](#before-registration) to confirm every expected sequence appears with state `r`.
+Keep the subscriber free of local writes. PostgreSQL copies sequence counters by name. Before each copy, [compare definitions](#compare-definitions) and verify that each identity column uses the same qualified sequence on both nodes. If the bindings differ, stop the handoff. Matching counters can still produce duplicate keys. After **each** copy, use the [subscription query](#before-registration) to confirm every expected sequence appears with state `r`.
 
 1. On the publisher, run `CREATE PUBLICATION p_seq FOR ALL SEQUENCES;` once. This includes **all persistent sequences in the database**, even unrelated ones. Before copying, check `pg_publication_sequences` for `p_seq`. Each sequence must have a matching name and definition on the subscriber and be safe to overwrite.
 2. On the subscriber, run `ALTER SUBSCRIPTION sub_demo ADD PUBLICATION p_seq;` for the initial copy. After later registrations replay, run `ALTER SUBSCRIPTION sub_demo REFRESH PUBLICATION;` to discover new sequences. This can also copy new tables. Existing counters stay unchanged.

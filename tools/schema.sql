@@ -129,6 +129,7 @@ CROSS JOIN LATERAL (
         ('not null', a.attnotnull::text),
         ('collation', nullif(a.attcollation, 0)::regcollation::text),
         ('identity', CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by default' END),
+        ('identity sequence', s.seqrelid::regclass::text),
         ('identity start', s.seqstart::text),
         ('identity increment', s.seqincrement::text),
         ('identity minvalue', s.seqmin::text),
