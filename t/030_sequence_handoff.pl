@@ -3,7 +3,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe refresh_cutoff);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $sub = node('sub');
@@ -22,6 +22,13 @@ WHERE s.subname = 'sub_demo' AND c.relkind = 'S'})
 	$pub->wait_for_catchup('sub_demo');
 }
 
+sub add_sequences
+{
+	my ($table, $count) = @_;
+	my $cutoff = refresh_cutoff($pub, $sub, 'sub_demo', $table);
+	sync_sequences("ADD PUBLICATION p_seq WITH (ddlsync_cutoff = '$cutoff')", $count);
+}
+
 $pub->safe_psql('postgres', q{
 CREATE TABLE orders (id serial PRIMARY KEY);
 SELECT ddlsync.register_table('orders');
@@ -31,7 +38,7 @@ CREATE PUBLICATION p_seq FOR ALL SEQUENCES;
 $pub->wait_for_catchup('sub_demo');
 my $serial = 'SELECT last_value, is_called FROM orders_id_seq';
 is($sub->safe_psql('postgres', $serial), '1|f', 'REC-07.serial@initial row replay leaves serial uncalled');
-sync_sequences('ADD PUBLICATION p_seq', 1);
+add_sequences('orders', 1);
 is($sub->safe_psql('postgres', $serial), '1|t', 'REC-07.serial@sync initial sync copies the called flag');
 
 $pub->safe_psql('postgres', q{
@@ -141,7 +148,7 @@ SELECT ddlsync.register_table('a');
 SELECT ddlsync.register_table('b');
 CREATE PUBLICATION p_seq FOR ALL SEQUENCES});
 $pub->wait_for_catchup('sub_demo');
-sync_sequences('ADD PUBLICATION p_seq', 3);
+add_sequences('a', 3);
 sync_sequences('REFRESH SEQUENCES', 3);
 my $values = q{
 SELECT id FROM a ORDER BY id;

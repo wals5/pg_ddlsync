@@ -9,7 +9,7 @@ use PostgreSQL::Test::Utils;
 use Test::More ();
 use Time::HiRes qw(time usleep);
 
-our @EXPORT_OK = qw(node durable_node subscribe wait_ready wait_channel wait_apply_lock
+our @EXPORT_OK = qw(node durable_node subscribe wait_ready wait_channel refresh_cutoff wait_apply_lock
   wait_payment check_payment failover_standby);
 
 sub node
@@ -103,6 +103,20 @@ SELECT EXISTS (
     WHERE r.application_name = '$name' AND r.state = 'streaming'
       AND a.query LIKE '%"p_ddl"%')})
 	  or die "the new sender on $name did not start streaming p_ddl";
+}
+
+# On a direct link, use the old route to confirm a fresh publication cutoff.
+sub refresh_cutoff
+{
+	my ($pub, $sub, $name, $table) = @_;
+	my $cutoff = $pub->lsn('insert');
+	$pub->safe_psql('postgres', "SELECT ddlsync.refresh_table('$table')");
+	$sub->poll_query_until('postgres', qq{
+SELECT remote_lsn > '$cutoff' FROM pg_subscription s
+JOIN pg_replication_origin_status ON external_id = 'pg_' || s.oid
+WHERE subname = '$name'})
+	  or die "$name did not apply the refresh after $cutoff";
+	return $cutoff;
 }
 
 # Hold the blocking lock until shutdown so the apply worker cannot race

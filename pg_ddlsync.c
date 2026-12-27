@@ -3635,8 +3635,8 @@ check_subscription_cutoff(AlterSubscriptionStmt *as, Oid subid)
 	if (option == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-				 errmsg("removing publications requires ddlsync_cutoff"),
-				 errhint("Pause writes on the publisher, record pg_current_wal_insert_lsn(), replicate a marker and supply the recorded LSN in WITH (ddlsync_cutoff = '...').")));
+				 errmsg("changing publications requires ddlsync_cutoff"),
+				 errhint("Pause writes on the publisher, record pg_current_wal_insert_lsn(), commit a marker on the old route and supply the recorded LSN in WITH (ddlsync_cutoff = '...').")));
 
 	/* Consume the extension option before core validates its own options. */
 	as->options = list_delete_ptr(as->options, option);
@@ -3711,7 +3711,7 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 		Oid			subid;
 		Subscription *sub;
 		bool		managed;
-		bool		removing_pubs;
+		bool		changing_pubs;
 		char		substream;
 		char		subtwophase;
 
@@ -3726,9 +3726,11 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 			return;
 
 		managed = pub_list_has_channel_pub(sub->publications);
-		removing_pubs = as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION ||
+		changing_pubs = as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
+			as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION ||
 			(as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION &&
-			 list_difference(sub->publications, as->publication) != NIL);
+			 (list_length(sub->publications) != list_length(as->publication) ||
+			  list_difference(sub->publications, as->publication) != NIL));
 		substream = sub->stream;
 		subtwophase = sub->twophasestate;
 		MemoryContextDelete(sub->cxt);
@@ -3802,34 +3804,38 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 						 errmsg("streaming must remain off on a pg_ddlsync subscription")));
 		}
 
-		if (removing_pubs)
+		if (changing_pubs)
 		{
-			bool		lists_channel = pub_list_has_channel_pub(as->publication);
 			bool		detach = as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION
-				? lists_channel : !lists_channel;
+				? pub_list_has_channel_pub(as->publication)
+				: as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION &&
+				!pub_list_has_channel_pub(as->publication);
 			DefElem    *refresh = find_defelem(as->options, "refresh");
 
-			if (detach || (refresh && !defGetBoolean(refresh)))
+			if (detach)
 			{
 				Relation	regrel = table_open(registry, AccessShareLock);
 				bool		empty = relation_is_empty(regrel);
 
 				table_close(regrel, AccessShareLock);
-				if (!empty && detach)
+				if (!empty)
 					ereport(ERROR,
 							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
 									as->subname),
 							 errhint("Unregister or drop managed tables before detaching p_ddl.")));
-				if (!empty)
-					ereport(ERROR,
-							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							 errmsg("cannot verify registered tables on subscription \"%s\" with refresh = false",
-									as->subname),
-							 errhint("Keep the default refresh when removing publications.")));
 			}
+			if (refresh && !defGetBoolean(refresh))
+				ereport(ERROR,
+						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+						 errmsg("cannot change publications on subscription \"%s\" with refresh = false",
+								as->subname),
+						 errhint("Keep the default refresh to verify the table mappings.")));
 
-			/* Even the first registration can still be queued. */
+			/*
+			 * Old events can start matching an added publication or stop
+			 * matching a removed one, even with an empty local registry.
+			 */
 			check_subscription_cutoff(as, subid);
 		}
 	}

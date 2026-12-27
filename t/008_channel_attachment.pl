@@ -84,7 +84,7 @@ INSERT INTO orders (id) VALUES ($id)");
 
 	# An empty registry cannot rule out a registration still in transit.
 	my ($rc, undef, $err) = $sub->psql('postgres', "\\set VERBOSITY verbose\n$detach");
-	ok($rc && $err =~ /55000:.*removing publications requires ddlsync_cutoff/,
+	ok($rc && $err =~ /55000:.*changing publications requires ddlsync_cutoff/,
 		"$empty\@missing cannot detach before the first registration without a cutoff") or diag($err);
 	BAIL_OUT("lost the channel before registration") unless $rc;
 
