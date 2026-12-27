@@ -171,16 +171,27 @@ CREATE SUBSCRIPTION sub_bc
     PUBLICATION p_ddl, p_down;
 });
 
-# Logical apply may commit asynchronously on the relay. Its last written
-# WAL position can still precede a commit already acknowledged to node_a.
+# A relay's current WAL position can include unrelated records. Wait for
+# a fresh committed value carried by the same subscriptions as the DDL.
+my $step = 0;
 sub wait_for_cascade
 {
+	my ($selective) = @_;
 	my $line = (caller)[2];
 	phase("before cascade at $line");
-	$node_a->wait_for_catchup('sub_ab');
-	phase("AB at $line");
-	$node_b->wait_for_catchup('sub_bc', 'replay', $node_b->lsn('insert'));
-	phase("BC at $line");
+	++$step;
+	$node_a->safe_psql('postgres', qq{
+INSERT INTO app.shared_dict VALUES ('step', '$step')
+ON CONFLICT (k) DO UPDATE SET v = excluded.v});
+	my @hops = (['AB', $node_b], ['BC', $node_c]);
+	push @hops, ['AD', $selective] if $selective;
+	for my $hop (@hops)
+	{
+		my ($route, $node) = @$hop;
+		$node->poll_query_until('postgres', "SELECT v FROM app.shared_dict WHERE k = 'step'", "$step")
+		  or die "step $step did not reach $route at line $line";
+		phase("$route at $line");
+	}
 }
 
 # node_d starts as a pre-existing native subscription WITHOUT p_ddl (brownfield pipeline!),
@@ -270,9 +281,7 @@ DELETE FROM usr.accounts WHERE username = 'bob';
 INSERT INTO app.shared_dict VALUES ('currency', 'USD');
 });
 
-wait_for_cascade();
-$node_a->wait_for_catchup('sub_ad_users');
-phase('catchup AD');
+wait_for_cascade($node_d);
 
 my @cascade = (['relay', $node_b], ['terminal', $node_c]);
 my @routes = (@cascade, ['selective', $node_d]);
@@ -302,17 +311,15 @@ $node_a->safe_psql(
 ALTER TABLE usr.accounts ADD COLUMN region text DEFAULT 'global';
 INSERT INTO usr.accounts (username, tier, region) VALUES ('carol', 'vip', 'apac');
 });
-wait_for_cascade();
-$node_a->wait_for_catchup('sub_ad_users');
-phase('catchup AD');
+wait_for_cascade($node_d);
 
 for my $route (@routes)
 {
 	my ($key, $node) = @$route;
 	is($node->safe_psql('postgres', 'SELECT username, tier, region FROM usr.accounts ORDER BY username'),
 		"alice|enterprise|global\ncarol|vip|apac", "ROUTE-19.$key\@rows backfill and later insert");
-	is($node->safe_psql('postgres', 'SELECT k, v FROM app.shared_dict'),
-		'currency|USD', "ROUTE-19.$key\@shared one row despite overlapping publications");
+	is($node->safe_psql('postgres', 'SELECT k, v FROM app.shared_dict ORDER BY k'),
+		"currency|USD\nstep|$step", "ROUTE-19.$key\@shared one row despite overlapping publications");
 }
 is($node_d->safe_psql('postgres', "SELECT to_regclass('app.orders') IS NULL"),
 	't', 'ROUTE-19.selective@excluded orders stay off the users route');
@@ -613,6 +620,9 @@ is( $node_c->safe_psql(
 	't',
 	'pg_ddlsync.enabled = off bypassed capture locally as expected');
 
+# Exercise removal of the large value before the next cascade marker.
+$node_a->safe_psql('postgres', 'COMMENT ON TABLE app.sales_orders IS NULL');
+
 # Zero-touch greenfield table lifecycle across A -> B -> C:
 # Exercises the complete initial bootstrap synthesis matrix in a single table
 # (GENERATED ALWAYS AS IDENTITY, nullable serial, explicit COLLATE, custom ENUM,
@@ -652,6 +662,13 @@ BEGIN;
 COMMIT;
 });
 wait_for_cascade();
+
+for my $route (@cascade)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', "$read_comment IS NULL"), 't',
+		"ROUTE-18.comment\@clear-$key large comment removed");
+}
 
 is( $node_c->safe_psql(
 		'postgres',
@@ -777,7 +794,8 @@ $node_b->safe_psql('postgres',
 $node_b->safe_psql('postgres', q{
 INSERT INTO app.dyn_tbl (id, v, extra, from_b) VALUES (2, 'b_write', 1, 'ok');
 INSERT INTO app.dyn_tbl (id, v) VALUES (3, 'next')});
-$node_b->wait_for_catchup('sub_bc');
+$node_c->poll_query_until('postgres', "SELECT v FROM app.dyn_tbl WHERE id=3", 'next')
+  or die 'post-handoff write did not reach C';
 phase('handoff');
 
 for my $route (@cascade)

@@ -18,7 +18,7 @@ make -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 1" \
   PROVE_TESTS="t/036_schema_matrix.pl t/038_data_types.pl"
 ```
 
-For the four-node test, search `tmp_check/log/regress_log_001_basic` for `four nodes`. Each entry measures the interval since the previous entry. The cascade entries separate work before the wait from the A → B and B → C waits and identify the calling line. Intervals of at least one second also appear in CI output. This is a diagnostic threshold only.
+For the four-node test, search `tmp_check/log/regress_log_001_basic` for `four nodes`. Each entry measures the interval since the previous entry. A new value in the shared dictionary marks each completed group of operations. The cascade entries separate work before the marker from delivery to B, C and, when required, D. They identify the calling line. Intervals of at least one second also appear in CI output. This is a diagnostic threshold only.
 
 ## Reproducible migration sequences
 
