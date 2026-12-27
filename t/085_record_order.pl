@@ -82,6 +82,8 @@ for my $spec (
 	['contains', 'bool', 'ref_span(a,NULL) @> b', 'REF-13'],
 	['bounds', 'regclass', q{lower(ref_spans(ref_span(a,a,'[]'),ref_span(b,b,'[]')))}, 'REF-13'],
 	['column', 'bool', 'span @> b', 'REF-13'],
+	['nullif', 'ref_span', 'NULLIF(span,span)', 'REF-13'],
+	['nulltest', 'bool', 'NULLIF(span,span) IS NULL', 'REF-13'],
 	['anyrange', 'bool', 'b <@ ANY (ARRAY[span])', 'REF-13'],
 	['condition', 'int', 'btrecordcmp(CASE WHEN record_lt(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(1))', 'REF-14'],
 	['branch', 'int', 'btrecordcmp(CASE WHEN id=1 THEN ROW(a) ELSE ROW(b) END,ROW(b))', 'REF-14'],
@@ -111,7 +113,7 @@ ALTER TABLE items
     ADD span_cmp int GENERATED ALWAYS AS
         (range_cmp(int4range((x).n,NULL),int4range((y).n,NULL))) STORED,
     ADD pair_lt bool GENERATED ALWAYS AS (((x).n,id) < ((y).n,id+1)) STORED,
-    ADD inside bool GENERATED ALWAYS AS (int4range(1,id+1) @> (x).n) STORED,
+    ADD inside bool GENERATED ALWAYS AS (NULLIF(int4range(1,id+1),'empty'::int4range) @> (x).n) STORED,
     ADD choice int GENERATED ALWAYS AS
         (btrecordcmp(CASE WHEN record_eq(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(1))) STORED,
     ADD poly int GENERATED ALWAYS AS (btrecordcmp(wrap(z=>1,v=>(x).n),wrap(v=>(y).n))) STORED,

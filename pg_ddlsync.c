@@ -1067,7 +1067,7 @@ contains_local_oid(Node *node, void *context)
 		fn = op->opfuncid;
 		args = op->args;
 	}
-	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr))
+	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr) || IsA(node, NullIfExpr))
 	{
 		OpExpr    *op = (OpExpr *) node;
 
@@ -1100,7 +1100,7 @@ contains_local_oid(Node *node, void *context)
 
 	if (orders_references(node, fn, args))
 		return true;
-	if (fn == F_OIDEQ || fn == F_OIDNE)
+	if ((fn == F_OIDEQ || fn == F_OIDNE) && !IsA(node, NullIfExpr))
 	{
 		bool		array = IsA(node, ScalarArrayOpExpr);
 		Node	   *left = reference_input(linitial(args));
