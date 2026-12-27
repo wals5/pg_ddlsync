@@ -19,6 +19,15 @@ sub target { $sub->safe_psql('postgres', shift); }
 subscribe($pub, $sub, 'sales', undef, 'WITH (disable_on_error=true)');
 source('CREATE TABLE alpha(i int); CREATE TABLE beta(i int)');
 target('CREATE TABLE beta(i int); CREATE TABLE alpha(i int)');
+my $functions = q{
+CREATE FUNCTION rec(v regclass, OUT val regclass, OUT n int) RETURNS record
+    LANGUAGE sql IMMUTABLE AS 'SELECT v, 1';
+CREATE FUNCTION recint(v regclass, OUT val int, OUT n int) RETURNS record
+    LANGUAGE sql IMMUTABLE AS $$SELECT CASE WHEN v='public.alpha'::regclass THEN 1 ELSE 2 END, 1$$;
+CREATE FUNCTION mystery(v regclass) RETURNS record
+    LANGUAGE sql IMMUTABLE AS 'SELECT ROW(v,1)'};
+source($functions);
+target($functions);
 my $order = q{SELECT 'alpha'::regclass::oid < 'beta'::regclass::oid};
 is(source($order) . target($order), 'tf', 'REF-11.register@order references sort in opposite orders');
 
@@ -39,7 +48,10 @@ sub rejected
 	my $count = source($events);
 	my $before = source($state);
 	my ($rc, undef, $err) = $pub->psql('postgres', "\\set VERBOSITY verbose\n$sql");
-	ok($rc && $err =~ /0A000:.*node-local OID/, "$id\@error") or diag($err || "accepted $sql");
+	my $reason = $key eq 'unknown'
+		? 'cannot determine the fields of an anonymous record used for ordering'
+		: 'node-local OID';
+	ok($rc && $err =~ /0A000:.*$reason/, "$id\@error") or diag($err || "accepted $sql");
 	is(source($events), $count, "$id\@events");
 	is(source($state), $before, "$id\@unchanged");
 }
@@ -69,6 +81,9 @@ for my $spec (
 	['bounds', 'regclass', q{lower(ref_spans(ref_span(a,a,'[]'),ref_span(b,b,'[]')))}, 'REF-13'],
 	['column', 'bool', 'span @> b', 'REF-13'],
 	['branch', 'int', 'btrecordcmp(CASE WHEN id=1 THEN ROW(a) ELSE ROW(b) END,ROW(b))', 'REF-14'],
+	['function', 'int', 'btrecordcmp(rec(a),rec(b))', 'REF-15'],
+	['funcarray', 'bool', 'ARRAY[rec(a)] < ARRAY[rec(b)]', 'REF-15'],
+	['unknown', 'int', 'btrecordcmp(mystery(a),mystery(b))', 'REF-15'],
 	['domain', 'bool', 'record_lt(x::wrapped_ref, y::wrapped_ref)'],
 	['least', 'wrapped', 'least(x,y)'],
 	['sort', 'wrapped[]', 'array_sort(ARRAY[x,y])'],
@@ -92,6 +107,7 @@ ALTER TABLE items
     ADD inside bool GENERATED ALWAYS AS (int4range(1,id+1) @> (x).n) STORED,
     ADD choice int GENERATED ALWAYS AS
         (btrecordcmp(CASE WHEN record_eq(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(3))) STORED,
+    ADD outrank int GENERATED ALWAYS AS (btrecordcmp(recint(a),recint(b))) STORED,
     ADD sorted amount[] GENERATED ALWAYS AS (array_sort(ARRAY[ROW((x).n)::amount,ROW((y).n)::amount])) STORED;
 SELECT ddlsync.refresh_table('items');
 INSERT INTO items(id,a,b,x,y,tag) VALUES (2,'beta','beta','(beta,2)','(beta,2)',0)});
@@ -105,6 +121,8 @@ for my $node ($pub, $sub)
 		"1|f\n2|t", 'REF-13.numeric@' . $node->name . ' ordinary range containment');
 	is($node->safe_psql('postgres', 'SELECT id,choice FROM items ORDER BY id'),
 		"1|-1\n2|-1", 'REF-14.numeric@' . $node->name . ' CASE compares numeric record results');
+	is($node->safe_psql('postgres', 'SELECT id,outrank FROM items ORDER BY id'),
+		"1|-1\n2|0", 'REF-15.numeric@' . $node->name . ' numeric OUT fields with a regclass input');
 	is($node->safe_psql('postgres', 'SELECT id,cmp,span_cmp,sorted FROM items ORDER BY id'),
 		"1|1|1|{(2),(8)}\n2|0|0|{(2),(2)}", 'REF-11.numeric@' . $node->name . ' numeric comparison and sort');
 }

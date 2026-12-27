@@ -52,6 +52,7 @@
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "fmgr.h"
+#include "funcapi.h"
 #include "mb/pg_wchar.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
@@ -1475,6 +1476,11 @@ types_have_references(List *types)
 		Oid			oid = list_nth_oid(types, i);
 		HeapTuple	tup;
 
+		if (oid == RECORDOID || oid == RECORDARRAYOID)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot determine the fields of an anonymous record used for ordering"),
+					 errhint("Cast the record to a named composite type or compare individual fields.")));
 		if (is_oid_alias(oid))
 			return true;
 		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
@@ -1487,26 +1493,53 @@ types_have_references(List *types)
 	return false;
 }
 
-/* Anonymous records have no catalog descriptor. Inspect their output fields. */
-static bool
-anonymous_row_has_reference(Node *node, void *context)
+/*
+ * Anonymous records have no type OID for their fields. Follow only the
+ * result expressions, leaving conditions to contains_local_oid. For a
+ * function with OUT parameters ask core for the actual result descriptor.
+ */
+static List *
+queue_ordered_value(List *types, Node *value)
 {
-	if (node == NULL)
-		return false;
-	if (IsA(node, RowExpr))
-		return ordered_values_have_references(castNode(RowExpr, node)->args);
-	/* The predicate is checked independently by contains_local_oid. */
-	if (IsA(node, CaseExpr))
+	Oid			type = exprType(value);
+	ListCell   *lc;
+	List	   *fields;
+
+	check_stack_depth();
+	if (type != RECORDOID && type != RECORDARRAYOID)
+		return list_append_unique_oid(types, type);
+	if (IsA(value, RowExpr))
+		fields = castNode(RowExpr, value)->args;
+	else if (IsA(value, ArrayExpr))
+		fields = castNode(ArrayExpr, value)->elements;
+	else if (IsA(value, CoalesceExpr))
+		fields = castNode(CoalesceExpr, value)->args;
+	else if (IsA(value, MinMaxExpr))
+		fields = castNode(MinMaxExpr, value)->args;
+	else if (IsA(value, CaseExpr))
 	{
-		CaseExpr   *expr = castNode(CaseExpr, node);
-		ListCell   *lc;
+		CaseExpr   *expr = castNode(CaseExpr, value);
 
 		foreach(lc, expr->args)
-			if (anonymous_row_has_reference((Node *) lfirst_node(CaseWhen, lc)->result, context))
-				return true;
-		return anonymous_row_has_reference((Node *) expr->defresult, context);
+			types = queue_ordered_value(types, (Node *) lfirst_node(CaseWhen, lc)->result);
+		return queue_ordered_value(types, (Node *) expr->defresult);
 	}
-	return expression_tree_walker(node, anonymous_row_has_reference, context);
+	else
+	{
+		TupleDesc	desc;
+
+		if (IsA(value, Const) && castNode(Const, value)->constisnull)
+			return types;
+		desc = get_expr_result_tupdesc(value, true);
+		if (desc == NULL)
+			return list_append_unique_oid(types, type);	/* unresolved record */
+		types = queue_column_types(types, desc);
+		FreeTupleDesc(desc);
+		return types;
+	}
+	foreach(lc, fields)
+		types = queue_ordered_value(types, lfirst(lc));
+	return types;
 }
 
 static bool
@@ -1515,20 +1548,8 @@ ordered_values_have_references(List *args)
 	List	   *types = NIL;
 	ListCell   *lc;
 
-	check_stack_depth();
 	foreach(lc, args)
-	{
-		Node	   *arg = lfirst(lc);
-		Oid			type = exprType(arg);
-
-		if (type == RECORDOID || type == RECORDARRAYOID)
-		{
-			if (anonymous_row_has_reference(arg, NULL))
-				return true;
-		}
-		else
-			types = list_append_unique_oid(types, type);
-	}
+		types = queue_ordered_value(types, lfirst(lc));
 	return types_have_references(types);
 }
 
