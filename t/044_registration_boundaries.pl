@@ -4,7 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe check_payment);
 
 my $type = 'CREATE TYPE payload AS (id int, tag text)';
 my $pub = node('pub', "$type; CREATE PUBLICATION p_biz FOR ALL TABLES");
@@ -402,6 +402,38 @@ for my $n ($pub, $sub)
 		'IDX-05.alter@rows-' . $n->name . ' resolves defaults after attachment and index creation');
 }
 
+# Enroll an empty target after a local index move. Existing subscribers
+# keep their placement and a fresh subscriber must not need tablespace hot.
+publish(q{
+CREATE PUBLICATION p_late;
+CREATE TABLE shipments(id int PRIMARY KEY, tag text);
+SELECT ddlsync.register_table('shipments');
+CREATE INDEX shipment_tag ON shipments(tag);
+ALTER INDEX shipment_tag SET TABLESPACE hot});
+$pub->wait_for_catchup('bounds');
+my $late = node('late');
+subscribe($pub, $late, 'late', 'p_ddl, p_late', 'WITH (disable_on_error = true)');
+publish(q{
+CREATE TABLE payments(id int PRIMARY KEY);
+ALTER PUBLICATION p_late ADD TABLE shipments, payments;
+SELECT ddlsync.register_table('payments');
+SELECT ddlsync.refresh_table('shipments');
+INSERT INTO shipments VALUES (1,'new');
+ALTER TABLE shipments ADD qty int DEFAULT 3;
+INSERT INTO payments VALUES (1)});
+my $placement = q{SELECT reltablespace <> 0 FROM pg_class WHERE oid='shipment_tag'::regclass};
+is(publish($placement), 't', 'BOUND-03.late@pub publisher retains local placement');
+my $index = q{SELECT pg_get_indexdef('shipment_tag'::regclass)};
+for my $node ($sub, $late)
+{
+	my $name = $node->name;
+	check_payment($node, $node == $sub ? 'bounds' : 'late', 1,
+		"BOUND-03.late\@progress-$name payment after refresh");
+	is($node->safe_psql('postgres', $placement), 'f', "BOUND-03.late\@placement-$name local placement");
+	is($node->safe_psql('postgres', $index), publish($index), "BOUND-03.late\@index-$name same definition");
+	is($node->safe_psql('postgres', 'TABLE shipments'), '1|new|3', "BOUND-03.late\@write-$name insert and ALTER");
+}
+$late->stop;
 $sub->stop;
 $pub->stop;
 done_testing();

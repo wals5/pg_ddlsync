@@ -880,7 +880,9 @@ deparse_indexdef_safe(Oid idxoid)
 
 	PG_TRY();
 	{
-		idxdef = pg_get_indexdef_string(idxoid);
+		/* The SQL variant omits the publisher's index tablespace. */
+		idxdef = TextDatumGetCString(DirectFunctionCall1(pg_get_indexdef,
+														 ObjectIdGetDatum(idxoid)));
 	}
 	PG_FINALLY();
 	{
@@ -5194,7 +5196,13 @@ prepare_index(DDLCommand *cmd, IndexStmt *index)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("CREATE INDEX CONCURRENTLY is not supported on pg_ddlsync tables")));
-	if (index->isconstraint || index->tableSpace != NULL)
+	if (index->tableSpace != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("CREATE INDEX with TABLESPACE is unsupported on pg_ddlsync registered table \"%s.%s\"",
+						get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)),
+				 errhint("Omit TABLESPACE and use default_tablespace for local placement.")));
+	if (index->isconstraint)
 		ereport_unsupported_managed_ddl(relid);
 
 	rel = table_open(relid, AccessShareLock);
