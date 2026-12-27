@@ -97,6 +97,34 @@ WHERE conrelid='existing'::regclass AND conname='local_ref'}), '1',
 # A subscriber-only domain CHECK may first be reached by a new type or
 # only by an expression. No enum event follows any of these commands.
 my $marker = 1;
+sub retry_change
+{
+	my ($label, $table, $domain, $ddl) = @_;
+	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
+	my $original = target($schema);
+	my $start = -s $b->logfile;
+	++$marker;
+	source("BEGIN; INSERT INTO payments VALUES ($marker); $ddl; COMMIT");
+	my $paid = "SELECT count(*) FROM payments WHERE id=$marker";
+	$b->poll_query_until('postgres', qq{
+SELECT NOT subenabled OR ($paid) > 0 FROM pg_subscription WHERE subname='sales'})
+	  or die "no outcome for $label";
+	like(slurp_file($b->logfile, $start), qr/check constraint "earlier" depends on a node-local OID/,
+		"$label\@error");
+	is_deeply([target($schema), target($paid)], [$original, '0'], "$label\@unchanged")
+	  or BAIL_OUT("subscriber accepted $ddl");
+	is(source("$events WHERE table_name='$table' AND op_type='check_enums'"), '0', "$label\@events");
+
+	target("ALTER DOMAIN $domain DROP CONSTRAINT earlier");
+	target('ALTER SUBSCRIPTION sales ENABLE');
+	check_payment($b, 'sales', $marker, "$label\@retry");
+	my $applied = source($schema);
+	my $object = $label =~ /^DEP-07\./ ? 'types' : 'object';
+	is(target($schema), $applied, "$label\@$object");
+	like($applied, qr/"type public\.$domain"/, "$label\@dependency") if $label =~ /^DEP-08\./;
+	return $applied;
+}
+
 for my $case (
 	['DEP-07.add', 'ADD COLUMN extra drift_add', "'alpha', 'alpha'"],
 	['DEP-07.convert', 'ALTER ref TYPE drift_convert'],
@@ -111,7 +139,7 @@ for my $case (
 	['DEP-08.replace', q{ALTER hit SET EXPRESSION AS ((ref::drift_replace) IS NOT NULL)}])
 {
 	my ($label, $ddl, $values) = @$case;
-	my ($group, $key) = split /\./, $label;
+	my (undef, $key) = split /\./, $label;
 	my $table = "refs_$key";
 	$ddl = "ALTER TABLE $table $ddl" unless $ddl =~ /^CREATE INDEX/;
 	$values //= "'alpha'";
@@ -127,34 +155,13 @@ SELECT ddlsync.register_table('$table');
 INSERT INTO $table VALUES (1, NULL)});
 	$a->wait_for_catchup('sales');
 
-	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
 	if ($key eq 'validate')
 	{
 		source("ALTER TABLE $table ADD CONSTRAINT valid CHECK ((ref::$domain) IS NULL OR id > 0) NOT VALID");
 		$a->wait_for_catchup('sales');
 	}
 	target("ALTER DOMAIN $domain ADD $order");
-	my $original = target($schema);
-	my $start = -s $b->logfile;
-	++$marker;
-	source("BEGIN; INSERT INTO payments VALUES ($marker); $ddl; COMMIT");
-	my $paid = "SELECT count(*) FROM payments WHERE id=$marker";
-	$b->poll_query_until('postgres', qq{
-SELECT NOT subenabled OR ($paid) > 0 FROM pg_subscription WHERE subname='sales'})
-	  or die "no outcome for $key";
-	like(slurp_file($b->logfile, $start), qr/check constraint "earlier" depends on a node-local OID/,
-		"$label\@error");
-	is_deeply([target($schema), target($paid)], [$original, '0'], "$label\@unchanged")
-	  or BAIL_OUT("subscriber accepted $ddl");
-	is(source("$events WHERE table_name='$table' AND op_type='check_enums'"), '0', "$label\@events");
-
-	target("ALTER DOMAIN $domain DROP CONSTRAINT earlier");
-	target('ALTER SUBSCRIPTION sales ENABLE');
-	check_payment($b, 'sales', $marker, "$label\@retry");
-	my $applied = source($schema);
-	my $object = $group eq 'DEP-07' ? 'types' : 'object';
-	is(target($schema), $applied, "$label\@$object");
-	like($applied, qr/"type public\.$domain"/, "$label\@dependency") if $group eq 'DEP-08';
+	retry_change($label, $table, $domain, $ddl);
 	source("INSERT INTO $table VALUES (2, $values)");
 	$a->wait_for_catchup('sales');
 	my $rows = "TABLE $table ORDER BY id";
@@ -165,6 +172,60 @@ SELECT NOT subenabled OR ($paid) > 0 FROM pg_subscription WHERE subname='sales'}
 		is(target("BEGIN; INSERT INTO $table(id) VALUES (3) RETURNING ref; ROLLBACK"),
 			'alpha', "$label\@local default evaluated on subscriber");
 	}
+}
+
+# PostgreSQL reparses dependent expressions on a type change. The bigint
+# overload introduces a domain even though the column's new type is built in.
+my $functions = q{
+CREATE DOMAIN mapped_ref AS regclass;
+CREATE FUNCTION mapped(x integer) RETURNS regclass LANGUAGE SQL IMMUTABLE
+    RETURN CASE WHEN x=0 THEN NULL ELSE 'alpha'::regclass END;
+CREATE FUNCTION mapped(x bigint) RETURNS mapped_ref LANGUAGE SQL IMMUTABLE
+    RETURN CASE WHEN x=0 THEN NULL ELSE 'alpha'::regclass END};
+source($functions);
+target($functions);
+for my $key (qw(check index partial generated))
+{
+	my $label = "DEP-09.$key";
+	my $table = "rebuilt_$key";
+	my $generated = $key eq 'generated';
+	my $columns = $generated ? 'x int, v bigint GENERATED ALWAYS AS (x) STORED' : 'v int';
+	my $rule = $key eq 'check' ? "ALTER TABLE $table ADD CHECK (v=0 OR mapped(v) IS NOT NULL)"
+	  : $key eq 'partial' ? "CREATE INDEX on_$key ON $table(id) WHERE mapped(v) IS NOT NULL"
+	  : "CREATE INDEX on_$key ON $table(mapped(v))";
+	source(qq{
+CREATE TABLE $table(id int PRIMARY KEY, $columns);
+SELECT ddlsync.register_table('$table');
+$rule;
+INSERT INTO $table VALUES (1,0)});
+	$a->wait_for_catchup('sales');
+	my $schema = "\\set table public.$table\n\\i tools/schema.sql";
+	my $type = $generated ? 'bigint' : 'integer';
+	my $original = target($schema);
+	like($original, qr/"function public\.mapped\($type\)"/, "$label\@before");
+	my $change = $generated ? 'SET EXPRESSION AS (x*2)' : 'TYPE bigint';
+	my $ddl = "ALTER TABLE $table ALTER v $change";
+	my $count = source($events);
+	source("ALTER DOMAIN mapped_ref ADD $order");
+	my ($failed, undef, $reason) = $a->psql('postgres', "\\set VERBOSITY verbose\n$ddl");
+	ok($failed && $reason =~ /0A000:.*constraint "earlier".*node-local OID/,
+		"$label\@publisher") or diag($reason);
+	source('ALTER DOMAIN mapped_ref DROP CONSTRAINT earlier');
+	is_deeply([source($schema), source($events)], [$original, $count], "$label\@rollback");
+
+	target("ALTER DOMAIN mapped_ref ADD $order");
+	if ($generated)
+	{
+		# Changing the unrelated primary key must not recheck the index on v.
+		++$marker;
+		source("ALTER TABLE $table ALTER id TYPE bigint; INSERT INTO payments VALUES ($marker)");
+		check_payment($b, 'sales', $marker, 'DEP-09.generated@unrelated');
+	}
+	my $after = retry_change($label, $table, 'mapped_ref', $ddl);
+	like($after, qr/"function public\.mapped\(bigint\)".*RETURNS public\.mapped_ref/, "$label\@overload");
+	source("INSERT INTO $table VALUES (2,1)");
+	$a->wait_for_catchup('sales');
+	is(target("TABLE $table ORDER BY id"), $generated ? "1|0|0\n2|1|2" : "1|0\n2|1", "$label\@rows");
 }
 
 $b->stop;

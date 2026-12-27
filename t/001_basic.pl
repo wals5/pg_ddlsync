@@ -18,6 +18,20 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use t::DDLSync qw(wait_channel wait_ready);
+use Time::HiRes qw(time);
+
+my $last = time;
+sub phase
+{
+	my ($stage) = @_;
+	my $now = time;
+	my $elapsed = $now - $last;
+	my $message = sprintf("four nodes %s %.3fs", $stage, $elapsed);
+	# Keep all timings in the TAP log. Highlight long waits on CI.
+	$elapsed >= 1 ? diag($message) : note($message);
+	$last = $now;
+}
 
 sub init_ddlsync_node
 {
@@ -38,6 +52,7 @@ my $node_a = init_ddlsync_node('node_a');
 my $node_b = init_ddlsync_node('node_b');
 my $node_c = init_ddlsync_node('node_c');
 my $node_d = init_ddlsync_node('node_d');
+phase('startup');
 
 my $connstr_a = $node_a->connstr . ' dbname=postgres';
 my $connstr_b = $node_b->connstr . ' dbname=postgres';
@@ -139,6 +154,7 @@ $node_b->safe_psql(
 	'postgres', q{
 CREATE PUBLICATION p_down FOR ALL TABLES;
 });
+phase('initial data');
 
 # Omit WITH (streaming = off): pg_ddlsync automatically defaults streaming = off!
 $node_b->safe_psql(
@@ -155,12 +171,27 @@ CREATE SUBSCRIPTION sub_bc
     PUBLICATION p_ddl, p_down;
 });
 
-# Logical apply may commit asynchronously on the relay. Its last written
-# WAL position can still precede a commit already acknowledged to node_a.
+# A relay's current WAL position can include unrelated records. Wait for
+# a fresh committed value carried by the same subscriptions as the DDL.
+my $step = 0;
 sub wait_for_cascade
 {
-	$node_a->wait_for_catchup('sub_ab');
-	$node_b->wait_for_catchup('sub_bc', 'replay', $node_b->lsn('insert'));
+	my ($selective) = @_;
+	my $line = (caller)[2];
+	phase("before cascade at $line");
+	++$step;
+	$node_a->safe_psql('postgres', qq{
+INSERT INTO app.shared_dict VALUES ('step', '$step')
+ON CONFLICT (k) DO UPDATE SET v = excluded.v});
+	my @hops = (['AB', $node_b], ['BC', $node_c]);
+	push @hops, ['AD', $selective] if $selective;
+	for my $hop (@hops)
+	{
+		my ($route, $node) = @$hop;
+		$node->poll_query_until('postgres', "SELECT v FROM app.shared_dict WHERE k = 'step'", "$step")
+		  or die "step $step did not reach $route at line $line";
+		phase("$route at $line");
+	}
 }
 
 # node_d starts as a pre-existing native subscription WITHOUT p_ddl (brownfield pipeline!),
@@ -171,10 +202,14 @@ CREATE SUBSCRIPTION sub_ad_users
     CONNECTION '$connstr_a'
     PUBLICATION p_users;
 });
+phase('subscriptions');
 
-$node_b->wait_for_subscription_sync($node_a, 'sub_ab');
-$node_c->wait_for_subscription_sync($node_b, 'sub_bc');
-$node_d->wait_for_subscription_sync($node_a, 'sub_ad_users');
+wait_ready($node_a, $node_b, 'sub_ab');
+phase('initial AB');
+wait_ready($node_b, $node_c, 'sub_bc');
+phase('initial BC');
+wait_ready($node_a, $node_d, 'sub_ad_users');
+phase('initial AD');
 
 # Attach p_ddl online to the already-running native subscription on node_d
 $node_d->safe_psql(
@@ -182,14 +217,16 @@ $node_d->safe_psql(
 ALTER SUBSCRIPTION sub_ad_users SET (streaming = off);
 ALTER SUBSCRIPTION sub_ad_users ADD PUBLICATION p_ddl;
 });
-$node_a->wait_for_catchup('sub_ad_users');
+phase('attach');
+wait_channel($node_a, $node_d, 'sub_ad_users');
+phase('catchup AD');
 
 is( $node_d->safe_psql(
 		'postgres',
 		"SELECT srsubstate FROM pg_subscription_rel WHERE srrelid = 'ddlsync.ddl_channel'::regclass"
 	),
 	'r',
-	'online ADD PUBLICATION p_ddl attached cleanly and marked ddl_channel READY on node_d'
+	'ROUTE-19.selective@channel online attachment marked ddl_channel READY'
 );
 
 is( $node_b->safe_psql(
@@ -197,7 +234,7 @@ is( $node_b->safe_psql(
 		"SELECT srsubstate FROM pg_subscription_rel WHERE srrelid = 'ddlsync.ddl_channel'::regclass"
 	),
 	'r',
-	'ddl_channel marked READY immediately on node_b');
+	'ROUTE-19.relay@channel ddl_channel marked READY on the relay');
 
 # Unregistered tables remain 100% unrestricted on publisher & subscriber
 $node_a->safe_psql(
@@ -244,44 +281,48 @@ DELETE FROM usr.accounts WHERE username = 'bob';
 INSERT INTO app.shared_dict VALUES ('currency', 'USD');
 });
 
-wait_for_cascade();
-$node_a->wait_for_catchup('sub_ad_users');
+wait_for_cascade($node_d);
 
-is($node_c->safe_psql('postgres', "SELECT count(*) FROM ddlsync.managed_tables"),
-	'6',
-	'all 6 published tables registered across cascading A -> B -> C without forward_publications GUC');
-
-is($node_d->safe_psql('postgres', "SELECT count(*) FROM ddlsync.managed_tables"),
-	'2',
-	'selective subscriber node_d registered only the 2 p_users tables');
+my @cascade = (['relay', $node_b], ['terminal', $node_c]);
+my @routes = (@cascade, ['selective', $node_d]);
+my $users = "app.shared_dict|r\nusr.accounts|r";
+my $all = join("\n", '"App Mixed"."Order Line"|r', 'app.audit_events|r',
+	'app.orders|r', 'app.ri_switch|r', $users);
+for my $route (@routes)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', q{
+SELECT m.relid::regclass, r.srsubstate
+FROM ddlsync.managed_tables m LEFT JOIN pg_subscription_rel r ON r.srrelid=m.relid
+ORDER BY m.relid::regclass::text COLLATE "C"}),
+		$key eq 'selective' ? $users : $all, "ROUTE-19.$key\@registry exact registered tables and READY mappings");
+	is($node->safe_psql('postgres', 'SELECT username, tier FROM usr.accounts'),
+		'alice|enterprise', "ROUTE-19.$key\@initial UPDATE and DELETE using the identity index");
+}
 
 is( $node_c->safe_psql('postgres',
 		"SELECT pg_relation_size('ddlsync.ddl_channel')"),
 	'0',
-	'terminal subscriber node_c writes zero heap bytes to ddl_channel');
+	'ROUTE-19.terminal@heap terminal subscriber writes zero heap bytes to ddl_channel');
 
-is( $node_c->safe_psql('postgres', "SELECT username, tier FROM usr.accounts"),
-	'alice|enterprise',
-	'FOR TABLES IN SCHEMA usr + REPLICA IDENTITY USING INDEX replicated to node_c');
 # Verify online incremental DDL also replicates to brownfield-upgraded node_d
 $node_a->safe_psql(
 	'postgres', q{
 ALTER TABLE usr.accounts ADD COLUMN region text DEFAULT 'global';
 INSERT INTO usr.accounts (username, tier, region) VALUES ('carol', 'vip', 'apac');
 });
-wait_for_cascade();
-$node_a->wait_for_catchup('sub_ad_users');
+wait_for_cascade($node_d);
 
-is( $node_d->safe_psql(
-		'postgres',
-		"SELECT username, tier, region FROM usr.accounts ORDER BY username"),
-	qq(alice|enterprise|global
-carol|vip|apac),
-	'incremental ALTER TABLE + INSERT replicated to online-upgraded subscription on node_d'
-);
-is( $node_d->safe_psql('postgres', "SELECT k, v FROM app.shared_dict"),
-	'currency|USD',
-	'multi-publication table replicated to both pipelines');
+for my $route (@routes)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', 'SELECT username, tier, region FROM usr.accounts ORDER BY username'),
+		"alice|enterprise|global\ncarol|vip|apac", "ROUTE-19.$key\@rows backfill and later insert");
+	is($node->safe_psql('postgres', 'SELECT k, v FROM app.shared_dict ORDER BY k'),
+		"currency|USD\nstep|$step", "ROUTE-19.$key\@shared one row despite overlapping publications");
+}
+is($node_d->safe_psql('postgres', "SELECT to_regclass('app.orders') IS NULL"),
+	't', 'ROUTE-19.selective@excluded orders stay off the users route');
 
 # -------------------------------------------------------------------------
 # 3. Same-transaction interleaved DML -> DDL -> DML & DO procedural blocks
@@ -526,8 +567,7 @@ is($node_c->safe_psql('postgres', "SELECT k, v FROM app.ri_switch"),
 	'unqualified search_path DDL, pg_temp shadowing isolation, and incremental REPLICA IDENTITY NOTHING -> USING INDEX replicated'
 );
 
-# Compare complete catalog definitions (columns, constraints, indexes, comments, relreplident)
-# of "App Mixed"."Order Line V2" between publisher node_a and terminal subscriber node_c!
+# Check the renamed table at both hops of the cascade.
 my $catalog_sig_query = q{
 SELECT c.relreplident,
        (SELECT string_agg(a.attname || ':' || format_type(a.atttypid, a.atttypmod) || ':' || a.attnotnull || ':' || coalesce(co.collname, '') || ':' || coalesce(col_description(c.oid, a.attnum), ''), '|' ORDER BY a.attnum)
@@ -541,10 +581,13 @@ FROM pg_class c
 WHERE c.oid = '"App Mixed"."Order Line V2"'::regclass;
 };
 
-is( $node_c->safe_psql('postgres', $catalog_sig_query),
-	$node_a->safe_psql('postgres', $catalog_sig_query),
-	'node_a and node_c have 100% identical columns, constraints, unnamed/hash/brin indexes, and comments'
-);
+my $expected_catalog = $node_a->safe_psql('postgres', $catalog_sig_query);
+for my $route (@cascade)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', $catalog_sig_query), $expected_catalog,
+		"ROUTE-19.$key\@catalog quoted identifiers, constraints, indexes and comments");
+}
 
 # Verify DROP TABLE IF EXISTS on registered table & pg_ddlsync.enabled = off emergency bypass
 $node_a->safe_psql('postgres', "DROP TABLE IF EXISTS app.ri_switch");
@@ -553,16 +596,6 @@ $node_a->safe_psql(
 SET pg_ddlsync.enabled = off;
 COMMENT ON TABLE "App Mixed"."Order Line V2" IS 'local_bypass_only';
 });
-wait_for_cascade();
-
-is($node_c->safe_psql('postgres', "SELECT to_regclass('app.ri_switch')"),
-	'', 'DROP TABLE IF EXISTS cascaded cleanly across A -> B -> C');
-is( $node_c->safe_psql(
-		'postgres',
-		q{SELECT obj_description('"App Mixed"."Order Line V2"'::regclass) IS NULL}
-	),
-	't',
-	'pg_ddlsync.enabled = off bypassed capture locally as expected');
 
 # -------------------------------------------------------------------------
 # 5. >10KB TOASTed DDL event, unregister_table, publication ops, DROP TABLE & handoff
@@ -577,6 +610,18 @@ is($node_b->safe_psql('postgres', $read_comment), $long_comment,
 	'ROUTE-18.comment@relay full comment on the relay');
 is($node_c->safe_psql('postgres', $read_comment), $long_comment,
 	'ROUTE-18.comment@terminal full comment at the end of the cascade');
+
+is($node_c->safe_psql('postgres', "SELECT to_regclass('app.ri_switch')"),
+	'', 'DROP TABLE IF EXISTS cascaded cleanly across A -> B -> C');
+is( $node_c->safe_psql(
+		'postgres',
+		q{SELECT obj_description('"App Mixed"."Order Line V2"'::regclass) IS NULL}
+	),
+	't',
+	'pg_ddlsync.enabled = off bypassed capture locally as expected');
+
+# Exercise removal of the large value before the next cascade marker.
+$node_a->safe_psql('postgres', 'COMMENT ON TABLE app.sales_orders IS NULL');
 
 # Zero-touch greenfield table lifecycle across A -> B -> C:
 # Exercises the complete initial bootstrap synthesis matrix in a single table
@@ -618,6 +663,13 @@ COMMIT;
 });
 wait_for_cascade();
 
+for my $route (@cascade)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', "$read_comment IS NULL"), 't',
+		"ROUTE-18.comment\@clear-$key large comment removed");
+}
+
 is( $node_c->safe_psql(
 		'postgres',
 		"SELECT coalesce(opt_seq::text, 'NULL'), code, tier, total, code_tag, memo FROM greenfield.invoices ORDER BY id"
@@ -652,8 +704,9 @@ is( $node_c->safe_psql('postgres', $greenfield_sig_query),
 #    auto-attaches to SUBREL_STATE_READY while cascading auto-create to node_c;
 # 2) unregister_table stops DDL tracking and allows publication removal;
 # 3) re-adding a publication resumes native DML replication.
-$node_b->safe_psql('postgres',
-	"CREATE TABLE app.dyn_tbl (id int PRIMARY KEY, v text)");
+my $attached = $node_b->safe_psql('postgres', q{
+CREATE TABLE app.dyn_tbl (id int PRIMARY KEY, v text);
+SELECT 'app.dyn_tbl'::regclass::oid});
 $node_a->safe_psql(
 	'postgres', q{
 CREATE TABLE app.dyn_tbl (id int PRIMARY KEY, v text);
@@ -664,31 +717,44 @@ SELECT ddlsync.unregister_table('app.dyn_tbl');
 });
 wait_for_cascade();
 
+is($node_b->safe_psql('postgres', "SELECT 'app.dyn_tbl'::regclass::oid"),
+	$attached, 'REG-04.relay@oid attach preserves the empty table');
+for my $route (@cascade)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', q{
+SELECT r.srsubstate, m.relid IS NULL, pg_get_expr(d.adbin, d.adrelid)
+FROM pg_subscription_rel r LEFT JOIN ddlsync.managed_tables m ON m.relid=r.srrelid
+JOIN pg_attrdef d ON d.adrelid=r.srrelid
+WHERE r.srrelid='app.dyn_tbl'::regclass}),
+		'r|t|7', "REG-04.$key\@detach unregister keeps the mapping and previous default");
+}
+
 $node_a->safe_psql('postgres', q{
 ALTER PUBLICATION p_orders DROP TABLE app.dyn_tbl;
 COMMENT ON TABLE app.dyn_tbl IS 'local_only_while_unpublished';
 ALTER PUBLICATION p_orders ADD TABLE app.dyn_tbl;
+CREATE INDEX CONCURRENTLY idx_dyn_unlocked ON app.dyn_tbl (v);
 });
-wait_for_cascade();
 
-is( $node_c->safe_psql(
-		'postgres',
-		"SELECT obj_description('app.dyn_tbl'::regclass, 'pg_class') IS NULL"),
-	't',
-	'a local comment after unregistration stays on the publisher'
-);
+is($node_a->safe_psql('postgres', q{
+SELECT obj_description('app.dyn_tbl'::regclass, 'pg_class'), to_regclass('app.idx_dyn_unlocked') IS NOT NULL}),
+	'local_only_while_unpublished|t', 'REG-04.relay@publisher local DDL took effect on the writer');
 
-# Native DML continues replicating after unregister_table, while local DDL is unlocked!
+# A later native write proves progress past both local DDLs on each hop.
 $node_a->safe_psql('postgres',
 	"INSERT INTO app.dyn_tbl (id, v, extra) VALUES (1, 'still_dml', 9)");
-$node_a->safe_psql('postgres',
-	"CREATE INDEX CONCURRENTLY idx_dyn_unlocked ON app.dyn_tbl (v)");
 wait_for_cascade();
-
-is($node_c->safe_psql('postgres', "SELECT id, v, extra FROM app.dyn_tbl"),
-	'1|still_dml|9',
-	'empty attach on node_b and DDL before unregistration allow DML after reattachment'
-);
+for my $route (@cascade)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', 'TABLE app.dyn_tbl'), '1|still_dml|9',
+		"REG-04.$key\@rows native DML resumes after publication reattachment");
+	is($node->safe_psql('postgres', q{
+SELECT obj_description('app.dyn_tbl'::regclass, 'pg_class') IS NULL,
+       to_regclass('app.idx_dyn_unlocked') IS NULL}),
+		't|t', "REG-04.$key\@local comment and index stay on the publisher");
+}
 
 # Allowed publication operations while p_orders has registered tables
 $node_a->safe_psql(
@@ -725,19 +791,36 @@ $node_b->safe_psql('postgres', "DROP SUBSCRIPTION sub_ab");
 $node_b->safe_psql('postgres', "SELECT ddlsync.register_table('app.dyn_tbl')");
 $node_b->safe_psql('postgres',
 	"ALTER TABLE app.dyn_tbl ADD COLUMN from_b text DEFAULT 'handoff_ok'");
-$node_b->safe_psql('postgres',
-	"INSERT INTO app.dyn_tbl (id, v, extra, from_b) VALUES (2, 'b_write', 1, 'ok')");
-$node_b->wait_for_catchup('sub_bc');
+$node_b->safe_psql('postgres', q{
+INSERT INTO app.dyn_tbl (id, v, extra, from_b) VALUES (2, 'b_write', 1, 'ok');
+INSERT INTO app.dyn_tbl (id, v) VALUES (3, 'next')});
+$node_c->poll_query_until('postgres', "SELECT v FROM app.dyn_tbl WHERE id=3", 'next')
+  or die 'post-handoff write did not reach C';
+phase('handoff');
 
-is( $node_c->safe_psql('postgres',
-		"SELECT id, v, from_b FROM app.dyn_tbl ORDER BY id"),
-	qq(1|still_dml|handoff_ok
-2|b_write|ok),
-	'promoted transit node_b registered and replicated DDL + DML to node_c');
+for my $route (@cascade)
+{
+	my ($key, $node) = @$route;
+	is($node->safe_psql('postgres', "SELECT count(*) FROM ddlsync.managed_tables WHERE relid='app.dyn_tbl'::regclass"),
+		'1', "REC-20.$key\@registry re-registered after handoff");
+	# Replicated values alone cannot prove that C installed both defaults.
+	is($node->safe_psql('postgres', q{
+BEGIN;
+INSERT INTO app.dyn_tbl (id) VALUES (4) RETURNING extra, from_b;
+ROLLBACK}), '7|handoff_ok', "REC-20.$key\@defaults local defaults work after handoff");
+	is($node->safe_psql('postgres', 'TABLE app.dyn_tbl ORDER BY id'),
+		"1|still_dml|9|handoff_ok\n2|b_write|1|ok\n3|next|7|handoff_ok",
+		"REC-20.$key\@rows backfill, explicit write and both defaults after handoff");
+}
+is($node_a->safe_psql('postgres', q{
+TABLE app.dyn_tbl;
+SELECT count(*) FROM ddlsync.managed_tables WHERE relid='app.dyn_tbl'::regclass}),
+	"1|still_dml|9\n0", 'REC-20.relay@original no reverse changes to the original publisher');
 
 $node_d->stop;
 $node_c->stop;
 $node_b->stop;
 $node_a->stop;
+phase('shutdown');
 
 done_testing();

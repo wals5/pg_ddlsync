@@ -12,21 +12,29 @@ use Test::More;
 my $root = getcwd();
 my $work = tempdir(CLEANUP => 1);
 chdir $work or die $!;
-open my $matrix, '>', 'TEST_MATRIX.md' or die $!;
-print $matrix <<'MATRIX';
+my $cases = <<'MATRIX';
+| Outcome | Required observations |
+| --- | --- |
+| Sync | Rows agree. |
+
 | ID | Priority | Action | Run | Checks | Expected result |
+| --- | --- | --- | --- | --- | --- |
 | SAMPLE-01 | P0 | Change | base | pub, sub | Both nodes agree. |
 | SAMPLE-02 | P2 | Load | base | rows | Writes arrive. |
+
 | ID | Priority | Action | live | undo | Checks | Expected result |
+| --- | --- | --- | :---: | :---: | --- | --- |
 | SAMPLE-03 | P2 | Alter | S | — | data | Existing rows agree. |
 | ID | Priority | Action | Run | Checks | Expected result |
 | SAMPLE-04 | P2 | Repair | pause, resume | rows<br>pause @blocked<br>resume @next | Resume once. |
 MATRIX
-close $matrix;
 
 sub check
 {
-	my ($extra, $expected, $name) = @_;
+	my ($extra, $expected, $name, $text) = @_;
+	open my $matrix, '>', 'TEST_MATRIX.md' or die $!;
+	print $matrix $text // $cases;
+	close $matrix;
 	open my $log, '>', 'regress_log_001_sample' or die $!;
 	print $log "ok 1 - SAMPLE-01.base\@pub\n$extra\n";
 	close $log;
@@ -49,6 +57,17 @@ check("$sub.unknown", qr/Unknown IDs/, 'unknown observation suffix');
 check("$sub SAMPLE-01.base\@pub", qr/multiple observations/, 'two observations on one assertion');
 check("$sub\nok 3 - SAMPLE-01.base\@sub", qr/Duplicate observations/, 'duplicate');
 check("$sub\nok 3 - SAMPLE-01.base\@other", qr/Unknown IDs/, 'unexpected check');
+check("$sub\n[12:00:00.010](0.001s) not ok 3 - wrong row", qr/failed TAP result/,
+	'untagged failure after all observations');
+check("$sub\nBail out! worker stopped", qr/failed TAP result/, 'aborted after all observations');
+check("$sub\n" . <<'TAP', undef, 'diagnostics and TODO subtests do not fail a passing log');
+# Bail out! in a diagnostic
+# not ok 3 - quoted diagnostic
+# Subtest: later
+[12:00:00.010](0.001s)     not ok 1 - pending
+    1..1
+not ok 3 - later # TODO pending
+TAP
 $ENV{PG_DDLSYNC_LOAD} = 1;
 check($sub, qr/Missing IDs: SAMPLE-02\.base/, 'load coverage enabled');
 my $load = "$sub\nok 3 - SAMPLE-02.base\@rows";
@@ -62,10 +81,30 @@ check("$load\nok 9 - SAMPLE-04.pause\@next", qr/Unknown IDs/, 'only valid for re
 check("$load\n# Subtest: SAMPLE-04.pause\@rows", qr/subtest name/, 'a subtest is not an assertion');
 check("$load\nok 9 - see SAMPLE-04.pause\@rows", qr/must start/, 'no incidental evidence in description');
 
-# No future case may fall back to ID-only coverage.
-open my $more, '>>', 'TEST_MATRIX.md' or die $!;
-print $more "| SAMPLE-05 | P1 | Test | a, b | a \@rows | Missing b. |\n";
-close $more;
-check($load, qr/missing checks for b/, 'incomplete matrix row');
+# A malformed row must not silently reduce the number of required cases.
+check($load, qr/missing checks for b/, 'incomplete matrix row',
+	$cases . '| SAMPLE-05 | P1 | Test | a, b | a @rows | Missing b. |');
+check($load, qr/SAMPLE-05: no cases/, 'empty Run list',
+	$cases . '| SAMPLE-05 | P1 | Test | | rows | Empty. |');
+check($load, qr/SAMPLE-05: no cases/, 'grid with no applicable stages', $cases . <<'GRID');
+| ID | Priority | Action | live | undo | Checks | Expected result |
+| SAMPLE-05 | P1 | Test | — | — | rows | Empty. |
+GRID
+check($load, qr/Invalid matrix ID/, 'mistyped ID inside a table',
+	$cases . '| SAMPLE-o5 | P1 | Test | base | rows | Typo. |');
+check($load, qr/Invalid matrix row/, 'empty row inside a table',
+	$cases . '| | | | | | |');
+my $row = '| SAMPLE-05 | P1 | Test | base | rows | New table. |';
+check($load, qr/Invalid matrix row/, 'missing leading delimiter', $cases . substr($row, 1));
+my $covered = "$load\nok 9 - SAMPLE-05.base\@rows";
+check($covered, qr/Missing matrix header/, 'missing first header', "$row\n\n$cases");
+check($covered, qr/Missing matrix header/, 'cannot reuse workflow columns across sections',
+	"$cases\n### Another section\n\n$row");
+check($covered, qr/Missing matrix header/, 'separator without a new header',
+	"$cases| --- | --- | --- | --- | --- | --- |\n$row");
+check($load, qr/Invalid matrix stage/, 'duplicate grid stages even if one is unused',
+	$cases =~ s/live \| undo/live | live/r);
+check($covered, qr/Invalid matrix header/, 'broken header next to another table',
+	$cases . "| ID | Rank | Action | Run | Checks | Expected result |\n$row");
 chdir $root or die $!;
 done_testing();

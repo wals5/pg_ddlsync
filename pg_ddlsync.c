@@ -2293,6 +2293,29 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 }
 
 /*
+ * ALTER TYPE and SET EXPRESSION rebuild dependent indexes and constraints.
+ * A different overload can introduce a domain absent from the old tree.
+ */
+static List *
+queue_rebuilt_types(List *types, Oid relid, AttrNumber attnum)
+{
+	SysScanDesc scan = begin_column_dependencies(relid, attnum);
+	HeapTuple	tup;
+
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+
+		if (dep->classid == AttrDefaultRelationId ||
+			dep->classid == ConstraintRelationId ||
+			(dep->classid == RelationRelationId && get_rel_relkind(dep->objid) == RELKIND_INDEX))
+			types = queue_expression_types(types, dep->classid, dep->objid);
+	}
+	end_catalog_scan(scan);
+	return types;
+}
+
+/*
  * A subscriber-only domain rule can be reached solely through an expression,
  * even when the publisher has no enum signature to send. Use the dependencies
  * recorded by PostgreSQL for the new objects, including implicit casts.
@@ -2334,7 +2357,9 @@ check_replay_expressions(Oid relid, Node *stmt)
 					types = queue_expression_types(types, ConstraintRelationId,
 												   get_relation_constraint_oid(relid, name, false));
 			}
-			else if (cmd->subtype == AT_AddColumn || cmd->subtype == AT_SetExpression ||
+			else if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
+				types = queue_rebuilt_types(types, relid, get_attnum(relid, name));
+			else if (cmd->subtype == AT_AddColumn ||
 					 (cmd->subtype == AT_ColumnDefault && cmd->def))
 			{
 				Oid			def;
