@@ -237,7 +237,7 @@ For an added domain column, replay uses the publisher's default for historical r
 
 The default subscriber guard rejects a local `TRUNCATE` if any named table is registered. The whole statement fails before any table is emptied. Publisher-originated truncation still replicates, and local tables can be truncated independently. The superuser override `pg_ddlsync.allow_subscriber_ddl` also covers local truncation.
 
-After accidental data loss, check `confl_update_missing` in `pg_stat_subscription_stats` even if `apply_error_count` is zero. A later update can skip a missing row. Reconcile the affected rows before resuming writes.
+After accidental data loss, check both `confl_update_missing` and `confl_update_deleted` in the [status report](./tools/status.sql) or `pg_stat_subscription_stats`. PostgreSQL can skip an update and deliver later writes with zero apply errors. Compare and reconcile the affected rows before resuming writes.
 
 ### Common Topologies
 
