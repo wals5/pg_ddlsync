@@ -159,11 +159,11 @@ If the workload owner agrees to turn off two-phase replication, pause new prepar
 
 **Only for this two-phase change**, wait for catch-up, disable the subscription and wait for its workers to exit and its publisher slot to become inactive. Recheck prepared transactions. With none outstanding, run `ALTER SUBSCRIPTION existing_sub SET (two_phase = false);` separately, then `ALTER SUBSCRIPTION existing_sub ENABLE;` and verify replication resumes.
 
-For a compatible running subscription without a channel, [attach `p_ddl`](../README.md#common-topologies) with the default refresh. Wait for the new sender and run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on a published table.
+For a compatible running subscription without a channel, set `streaming = off` and [drain the original route](#replace-a-publication) before [attaching `p_ddl`](../README.md#common-topologies) with the default refresh. Wait for the new sender and run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on a published table.
 
 ## Replace a publication
 
-When apply restarts it uses the new publication names even for queued WAL. Removing a name can skip pending changes. Adding a name can replay historical DDL against a newly copied table before its registration. On a subscription already carrying `p_ddl`, use this procedure for **each** membership change, including a pure addition. Keep the original slot and replication origin intact.
+When apply restarts it uses the new publication names even for queued WAL. Removing a name can skip pending changes. Adding a name can replay historical DDL against a newly copied table before its registration. Use this procedure for **each** membership change on a subscription carrying `p_ddl`, including the first attachment of `p_ddl` to an existing subscription. Keep the original slot and replication origin intact.
 
 1. Keep the old publications. Pause writes, migrations and route changes for the affected tables, including tables about to join. Finish in-flight and prepared transactions. On a relay, drain the upstream link first. Prepare matching target tables for initial copy.
 2. Record the cutoff on the **direct publisher**. Then commit a marker on the **original writer** through the existing route. In A → B → C, take B's cutoff for C and issue the marker on A. A relay cannot call `refresh_table`. Use psql with autocommit.
@@ -174,14 +174,14 @@ SELECT pg_current_wal_insert_lsn() AS cutoff \gset
 \echo :cutoff
 ```
 
-Use a table already registered and received on every hop. A matching refresh advances the subscription origin at commit without changing the registration timestamp. On version 2.0.0 a terminal refresh can leave the origin unchanged. For that version or if no registered table is available, commit a distinct business write that the subscriber receives and verify its arrival. If no marker can traverse the old route, stop. Establish a new subscription from a verified baseline instead of guessing a cutoff.
+For a route already carrying `p_ddl`, use a table registered and received on every hop. A matching refresh advances the subscription origin at commit without changing the registration timestamp. On version 2.0.0 a terminal refresh can leave the origin unchanged. For the first attachment, for version 2.0.0 or if no registered table is available, commit a distinct business write that the subscriber receives and verify its arrival. If no marker can traverse the old route, stop. Establish a new subscription from a verified baseline instead of guessing a cutoff.
 
 ```sql
 -- Original writer
 SELECT ddlsync.refresh_table('app.orders');
 ```
 
-3. On the subscriber, use the exact value printed in step 2. Wait for `caught_up` to be true. A missing row or a null result means progress has not been established. Run the ALTER outside a transaction with default refresh.
+3. On the subscriber, use the exact value printed in step 2. Wait for `caught_up` to be true. A missing row or a null result means progress has not been established. Run the ALTER outside a transaction with default refresh. For a first attachment, replace `p_new` with `p_ddl`.
 
 ```sql
 \prompt 'Publisher cutoff LSN: ' cutoff
@@ -203,7 +203,7 @@ ALTER SUBSCRIPTION sub_demo DROP PUBLICATION p_old
     WITH (ddlsync_cutoff = :'cutoff');
 ```
 
-The extension consumes `ddlsync_cutoff` once. An ADD, DROP or SET that changes membership requires the default refresh and a fresh cutoff, even when the registry is empty. A missing or unreached cutoff raises `55000`. To detach `p_ddl`, first unregister all managed tables and verify replay. Creating a new subscription, attaching `p_ddl` for the first time and reordering an unchanged list do not require this option. Retrying a SET with the same names still validates an explicitly supplied cutoff.
+The extension consumes `ddlsync_cutoff` once. An ADD, DROP or SET that changes membership requires the default refresh and a fresh cutoff, even when the registry is empty. A missing or unreached cutoff raises `55000`. To detach `p_ddl`, first unregister all managed tables and verify replay. Creating a new subscription and reordering an unchanged list do not require this option. Retrying a SET with the same names still validates an explicitly supplied cutoff.
 
 The subscriber can check only the supplied LSN against its own origin. It cannot tell whether the cutoff is stale, belongs to another publisher or excludes a later write. If writes resume, start again with a fresh cutoff. If the link has been recreated or changes were already skipped, [compare definitions](#compare-definitions) and reconcile the rows before switching.
 
@@ -212,7 +212,7 @@ The subscriber can check only the supplied LSN against its own origin. It cannot
 For a table that already exists on both sides, [compare definitions](#compare-definitions) with `-v table=public.orders` before the first copy or registration. Reconcile differences that affect writes. For example, an extra subscriber CHECK can accept every initial row and stop a later update. Registration and refresh check the column layout and generated formulas, while existing defaults, constraints and indexes stay in place.
 
 1. On the publisher, wait until all `pgoutput` slots in this database are active and streaming. For the target table, confirm that every subscription carrying its business publication also requests `p_ddl`.
-2. On the subscriber, check for a running apply worker and a ready channel. For an [existing subscription](../README.md#common-topologies), attach the channel with the default refresh and wait for the worker to reconnect. Confirm the new publication list.
+2. On the subscriber, check for a running apply worker and a ready channel. For an [existing subscription](../README.md#common-topologies), confirm the cutoff, attach the channel with the default refresh and wait for the worker to reconnect. Confirm the new publication list.
 3. If the publisher table already contains data, create the matching table on the subscriber and let native initial sync finish **before** registering it. The status report lists registered tables. To check a table that is still joining, run this on the subscriber with your subscription name.
 
 ```sql

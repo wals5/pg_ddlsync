@@ -27,6 +27,7 @@ my ($ret, $out, $err) = $b->psql('postgres', $check);
 isnt($ret, 0, 'ROUTE-09.missing-ddl@rejected second hop reports missing channel');
 like($err, qr/"bc".*"p_down".*"p_ddl"/, 'ROUTE-09.missing-ddl@diagnostic error identifies slot and publication');
 
+my $native_cutoff = $b->lsn('insert');
 $a->safe_psql('postgres', q{
 SELECT ddlsync.register_table('orders');
 INSERT INTO orders VALUES (1);
@@ -36,7 +37,8 @@ $b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
 my $registered = q{SELECT count(*) FROM ddlsync.managed_tables
     WHERE relid = 'orders'::regclass};
 is($c->safe_psql('postgres', $registered), '0', 'ROUTE-09.missing-ddl@registry a missed registration needs a refresh');
-$c->safe_psql('postgres', 'ALTER SUBSCRIPTION bc ADD PUBLICATION p_ddl');
+$c->safe_psql('postgres',
+	"ALTER SUBSCRIPTION bc ADD PUBLICATION p_ddl WITH (ddlsync_cutoff = '$native_cutoff')");
 wait_channel($b, $c, 'bc');
 is($b->safe_psql('postgres', $check), 't', 'ROUTE-09.covered-relay@coverage corrected second hop is covered');
 my $refresh = q{SELECT ddlsync.refresh_table('orders')};

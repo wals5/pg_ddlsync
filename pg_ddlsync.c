@@ -3782,6 +3782,9 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 								as->subname),
 						 errhint("Run ALTER SUBSCRIPTION %s SET (streaming = off) first.",
 								 quote_identifier(as->subname))));
+
+			/* A newly attached channel can expose DDL from older WAL too. */
+			check_subscription_cutoff(as, subid);
 			return;
 		}
 

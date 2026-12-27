@@ -77,7 +77,7 @@ INSERT INTO orders (id) VALUES ($id)");
 
 	# Retry with the default refresh. The second attachment also exercises a
 	# channel containing historical rows from the first registration.
-	$sub->safe_psql('postgres', $attach);
+	$sub->safe_psql('postgres', "$attach WITH (ddlsync_cutoff = '$cutoff')");
 	wait_channel($pub, $sub, 'sub_biz');
 	is($sub->safe_psql('postgres', $mapping),
 		"ddlsync.ddl_channel|r\norders|r", "$attach_case\@ready makes the channel READY");

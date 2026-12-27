@@ -3,7 +3,7 @@
 # Attach pg_ddlsync to a running FOR ALL TABLES subscription.
 use strict;
 use warnings FATAL => 'all';
-use t::DDLSync qw(node subscribe wait_channel);
+use t::DDLSync qw(publication_cutoff node subscribe wait_channel);
 use Test::More;
 
 my $tables = q{
@@ -84,8 +84,10 @@ is($explicit, '0', 'START-03.explicit@later an unrelated new table stays out');
 is($schema, '1', 'START-03.schema@later a new table joins the schema publication');
 
 $sub->safe_psql('postgres', 'CREATE SEQUENCE seq');
-$sub->safe_psql('postgres', q{
-ALTER SUBSCRIPTION live ADD PUBLICATION p_ddl, explicit_orders, schema_orders, "All tables"});
+my $cutoff = publication_cutoff($pub, $sub, 'live', 'UPDATE orders SET amount = 42 WHERE id = 1');
+$sub->safe_psql('postgres', qq{
+ALTER SUBSCRIPTION live ADD PUBLICATION p_ddl, explicit_orders, schema_orders, "All tables"
+    WITH (ddlsync_cutoff = '$cutoff')});
 wait_channel($pub, $sub, 'live');
 
 $pub->safe_psql('postgres', q{

@@ -13,7 +13,7 @@ use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
-use t::DDLSync qw(wait_channel);
+use t::DDLSync qw(publication_cutoff wait_channel);
 use Test::More;
 
 sub init_ddlsync_node
@@ -121,8 +121,13 @@ expect_psql_error(
 
 $node_sub->safe_psql('postgres',
 	"ALTER SUBSCRIPTION sub_fail SET (streaming = off)");
+my $cutoff = publication_cutoff($node_pub, $node_sub, 'sub_fail', q{
+BEGIN;
+INSERT INTO app.items (id, name) VALUES (0, 'marker');
+DELETE FROM app.items WHERE id = 0;
+COMMIT});
 $node_sub->safe_psql('postgres',
-	"ALTER SUBSCRIPTION sub_fail ADD PUBLICATION p_ddl");
+	"ALTER SUBSCRIPTION sub_fail ADD PUBLICATION p_ddl WITH (ddlsync_cutoff = '$cutoff')");
 wait_channel($node_pub, $node_sub, 'sub_fail');
 
 expect_psql_error(

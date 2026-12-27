@@ -196,14 +196,14 @@ The publisher checks the active senders' `START_REPLICATION` commands before wri
 
 Keep at least one publication covering each registered table on every intended subscriber. Renaming a publication also removes its old name. A streaming sender can still have an apply backlog.
 
-**Change for scripts written for 2.0.0.** On a subscription already carrying `p_ddl`, [drain the existing route](./docs/operations.md#replace-a-publication) before adding or removing publication names. Supply a fresh `WITH (ddlsync_cutoff = '…')` on each `ADD PUBLICATION`, `DROP PUBLICATION` or `SET PUBLICATION` that changes membership. Keep the default refresh. This includes additions such as a sequence publication and changes with an empty registry. Creating a subscription, first attaching `p_ddl` to a native subscription and reordering the same names need no cutoff.
+**Change for scripts written for 2.0.0.** When attaching `p_ddl` or changing a subscription that already carries it, [drain the existing route](./docs/operations.md#replace-a-publication) before adding or removing publication names. Supply a fresh `WITH (ddlsync_cutoff = '…')` on each `ADD PUBLICATION`, `DROP PUBLICATION` or `SET PUBLICATION` that changes membership. Keep the default refresh. This includes additions such as a sequence publication and changes with an empty registry. Creating a subscription and reordering the same names need no cutoff.
 
 To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it before detaching. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
 
 ### Adding a subscriber to a registered table
 
 1. Pause DDL for the joining table. Pre-create matching tables on the new subscriber for every table already in the publication. Let PostgreSQL copy existing rows. `copy_data = false` skips the initial row copy for the entire subscription. PostgreSQL still looks up the target tables.
-2. Include `p_ddl` and the business publication in one subscription. If extending an existing `p_ddl` subscription, [confirm the old route has drained](./docs/operations.md#replace-a-publication) before changing its publication list. Wait for streaming and for existing targets to reach `READY`. To let pg_ddlsync create a missing **empty** table, subscribe to `p_ddl` and an empty business publication first. Then add the empty table to that publication on the sender and keep it empty until registration arrives.
+2. Include `p_ddl` and the business publication in one subscription. If attaching the channel or extending an existing `p_ddl` subscription, [confirm the old route has drained](./docs/operations.md#replace-a-publication) before changing its publication list. Wait for streaming and for existing targets to reach `READY`. To let pg_ddlsync create a missing **empty** table, subscribe to `p_ddl` and an empty business publication first. Then add the empty table to that publication on the sender and keep it empty until registration arrives.
 3. On the original publisher run `SELECT ddlsync.refresh_table('app.orders');`. Verify the registration in `ddlsync.managed_tables` on the new node before resuming DDL. Repeating the call is safe. It sends metadata only. It cannot restore missing rows or repair earlier schema drift.
 
 ### Checking a cascade
@@ -245,11 +245,11 @@ After accidental data loss, check both `confl_update_missing` and `confl_update_
 
 - **Multi-Hop Cascading (`A -> B -> C`)**: Create a downstream publication on transit node `B` (e.g. `CREATE PUBLICATION p_down FOR ALL TABLES;`) and subscribe `C` to `PUBLICATION p_ddl, p_down`. Node `B` forwards matching DDL events to `C` automatically.
 - **Attaching to a Running Native Subscription Online**:
-  [Check compatibility first](./docs/operations.md#check-an-existing-subscription). Each database supports one incoming `p_ddl` subscription, including disabled subscriptions. Two-phase replication must be off. For a compatible, enabled subscription, run these statements separately on the subscriber. Skip the first if streaming is already off.
+  [Check compatibility first](./docs/operations.md#check-an-existing-subscription). Each database supports one incoming `p_ddl` subscription, including disabled subscriptions. Two-phase replication must be off. On a compatible, enabled subscription, run `ALTER SUBSCRIPTION existing_sub SET (streaming = off);` first if needed. [Drain the original route](./docs/operations.md#replace-a-publication) using a business write. A native subscription cannot receive a refresh marker. Once the write arrives and the origin reaches the cutoff, run the attachment in psql using the confirmed `cutoff` variable.
 
   ```sql
-  ALTER SUBSCRIPTION existing_sub SET (streaming = off);
-  ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl;
+  ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl
+      WITH (ddlsync_cutoff = :'cutoff');
   ```
   When first attaching `p_ddl` with `ADD PUBLICATION` or `SET PUBLICATION`, keep the default refresh. The extension rejects `refresh = false` because the subscriber needs a local channel mapping to apply DDL. Wait for replication to resume before registering tables. Refreshing an older, incomplete subscription cannot recover events it already skipped.
 - [Preview and clean up local channel history](./docs/operations.md#retain-channel-history) on publishers and transit nodes.

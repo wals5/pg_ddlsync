@@ -9,7 +9,7 @@ use PostgreSQL::Test::Utils;
 use Test::More ();
 use Time::HiRes qw(time usleep);
 
-our @EXPORT_OK = qw(node durable_node subscribe wait_ready wait_channel refresh_cutoff wait_apply_lock
+our @EXPORT_OK = qw(node durable_node subscribe wait_ready wait_channel publication_cutoff wait_apply_lock
   wait_payment check_payment failover_standby);
 
 sub node
@@ -106,16 +106,16 @@ SELECT EXISTS (
 }
 
 # On a direct link, use the old route to confirm a fresh publication cutoff.
-sub refresh_cutoff
+sub publication_cutoff
 {
-	my ($pub, $sub, $name, $table) = @_;
+	my ($pub, $sub, $name, $marker) = @_;
 	my $cutoff = $pub->lsn('insert');
-	$pub->safe_psql('postgres', "SELECT ddlsync.refresh_table('$table')");
+	$pub->safe_psql('postgres', $marker);
 	$sub->poll_query_until('postgres', qq{
 SELECT remote_lsn > '$cutoff' FROM pg_subscription s
 JOIN pg_replication_origin_status ON external_id = 'pg_' || s.oid
 WHERE subname = '$name'})
-	  or die "$name did not apply the refresh after $cutoff";
+	  or die "$name did not apply the marker after $cutoff";
 	return $cutoff;
 }
 

@@ -3,7 +3,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe refresh_cutoff);
+use t::DDLSync qw(node subscribe publication_cutoff);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $sub = node('sub');
@@ -25,7 +25,8 @@ WHERE s.subname = 'sub_demo' AND c.relkind = 'S'})
 sub add_sequences
 {
 	my ($table, $count) = @_;
-	my $cutoff = refresh_cutoff($pub, $sub, 'sub_demo', $table);
+	my $cutoff = publication_cutoff($pub, $sub, 'sub_demo',
+		"SELECT ddlsync.refresh_table('$table')");
 	sync_sequences("ADD PUBLICATION p_seq WITH (ddlsync_cutoff = '$cutoff')", $count);
 }
 
