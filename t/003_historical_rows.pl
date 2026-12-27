@@ -229,6 +229,11 @@ INSERT INTO edges VALUES (2,'alpha','beta',7),(3,'pg_class','beta',8)});
 $pub->wait_for_catchup('sub_rows');
 is($sub->safe_psql('postgres', 'SELECT * FROM edges ORDER BY id'),
 	"1|alpha|beta|7|t\n2|alpha|beta|7|t\n3|pg_class|beta|8|f", 'VALUE-02.portable@rows equality uses local references');
+my $partial = q{
+SELECT indisunique, pg_get_expr(indpred, indrelid) FROM pg_index
+WHERE indexrelid='by_tag'::regclass AND indrelid='edges'::regclass};
+is($sub->safe_psql('postgres', $partial), $pub->safe_psql('postgres', $partial),
+	'VALUE-02.portable@index unique equality predicate survives refresh');
 is($sub->safe_psql('postgres', q{SELECT to_regclass('allowed_edge') IS NOT NULL}),
 	't', 'VALUE-02.membership@index IN, ANY and NULLIF null tests survive refresh');
 

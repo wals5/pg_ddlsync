@@ -22,6 +22,8 @@ unlike($report, qr/unrelated/, 'OPS-01.disabled@unrelated unrelated native subsc
 like($report, qr/offline\|disabled/, 'OPS-01.disabled@state subscription');
 like($report, qr/ddlsync.ddl_channel\|unknown\|missing mapping/,
 	'OPS-01.missing-mapping@state channel mapping is visible even with no registrations');
+like($report, qr/offline\|disabled\|\{p_ddl,p_biz\}\|unknown\|unknown\|/,
+	'OPS-01.missing-mapping@progress requested publications have no received or applied position');
 $sub->safe_psql('postgres', 'DROP SUBSCRIPTION offline');
 # Keep the initial copy pending until we have inspected the report.
 # The target is registered locally before attaching the new upstream.

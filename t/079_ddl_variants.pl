@@ -65,6 +65,11 @@ FROM pg_attribute, items WHERE attrelid='items'::regclass AND attname='samples' 
 	is($node->safe_psql('postgres', 'TABLE items ORDER BY id'),
 		"1|1|2|3|4|5|\n2|8|2|3|4|5|\n3||||||{{{1,2},{3,4}}}",
 		"FORM-13.defaults-$side\@rows reset, clear five defaults and retain array values");
+	is($node->safe_psql('postgres', q{
+BEGIN;
+UPDATE items SET x=DEFAULT, y=DEFAULT, z=DEFAULT, u=DEFAULT, v=DEFAULT
+WHERE id=1 RETURNING num_nonnulls(x,y,z,u,v);
+ROLLBACK}), '0', "FORM-13.defaults-$side\@update DEFAULT now clears all five values");
 	is($node->safe_psql('postgres', q{SELECT count(*) FROM pg_attrdef WHERE adrelid='items'::regclass}),
 		'0', "FORM-13.catalog-$side\@defaults defaults are absent");
 }

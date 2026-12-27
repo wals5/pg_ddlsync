@@ -67,13 +67,20 @@ CREATE TABLE quotes (id int PRIMARY KEY, items basket, extra item[])};
 source($nested);
 target($nested);
 my $quotes = report('quotes');
-is(target($quotes), source($quotes), 'matching nested dependencies');
-my @matches = target($quotes) =~ /"type public.stage", "labels"/g;
+my $before = target($quotes);
+is($before, source($quotes), 'matching nested dependencies');
+my @matches = $before =~ /"type public.stage", "labels"/g;
 is(scalar @matches, 1, 'shared enum appears once');
-target(q{
+my ($price, $memo, $allowed) = split /\|/, target(q{
 ALTER DOMAIN cost SET DEFAULT 7;
 ALTER TYPE item ADD ATTRIBUTE memo text;
-CREATE OR REPLACE FUNCTION allowed(int) RETURNS boolean LANGUAGE SQL IMMUTABLE RETURN $1 >= 1});
+CREATE OR REPLACE FUNCTION allowed(int) RETURNS boolean LANGUAGE SQL IMMUTABLE RETURN $1 >= 1;
+CREATE TEMP TABLE sample(price cost, detail item);
+INSERT INTO sample(detail) VALUES (ROW(1,'{draft}','added'))
+RETURNING price, (detail).memo, allowed(0)});
+is($price, '7', 'DEP-02.domain@value omitted price inherits the changed domain default');
+is($memo, 'added', 'DEP-02.composite@value the new composite field stores its value');
+is($allowed, 'f', 'DEP-02.function@value the local CHECK function now rejects zero');
 my $diff = target($quotes);
 like($diff, qr/"type public.cost", "domain default", "7"/, 'DEP-02.domain@report nested default');
 like($diff, qr/"type public.item", "fields", .*memo/, 'DEP-02.composite@report nested layout');

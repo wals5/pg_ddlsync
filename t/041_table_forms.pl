@@ -21,7 +21,7 @@ sub progress
 {
 	++$marker;
 	publish("INSERT INTO payments VALUES ($marker)");
-	check_payment($sub, 'forms', $marker);
+	check_payment($sub, 'forms', $marker, shift);
 }
 
 sub both
@@ -65,6 +65,8 @@ publish(q{
 CREATE TABLE IF NOT EXISTS prices (wrong int);
 CREATE TABLE IF NOT EXISTS prices AS SELECT 3 AS wrong});
 is(publish($events), $before, 'FORM-01.retry@events neither CREATE emits an event');
+is(publish(q{SELECT count(*) FROM ddlsync.managed_tables WHERE relid='prices'::regclass}),
+	'1', 'FORM-01.retry@registry both CREATE forms preserve registration');
 progress();
 both(q{
 SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
@@ -269,7 +271,7 @@ both(q{SELECT to_regclass('prices') IS NULL, NOT EXISTS (
 $before = publish($events);
 publish('DROP TABLE IF EXISTS prices');
 is(publish($events), $before, 'FORM-06.missing@events repeated DROP emits no event');
-progress();
+progress('FORM-06.missing@resume payment arrives once after the redundant DROP');
 $sub->stop;
 $pub->stop;
 done_testing();

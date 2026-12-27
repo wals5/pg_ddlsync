@@ -139,6 +139,10 @@ for my $spec (
 	progress();
 	my $def = "SELECT pg_get_indexdef('$name'::regclass)";
 	is($b->query_safe($def), $a->query_safe($def), "INDEX-01.$key\@definition index definition");
+	is($b->query_safe(qq{
+SELECT indisvalid AND indisready AND indislive FROM pg_index
+WHERE indexrelid='$name'::regclass AND indrelid='orders'::regclass}),
+		't', "INDEX-01.$key\@ready subscriber index is usable for reads and writes");
 }
 for my $node ($pub, $sub)
 {

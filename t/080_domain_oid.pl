@@ -56,6 +56,10 @@ INSERT INTO live_refs VALUES (2,'alpha','alpha')});
 $a->wait_for_catchup('sales');
 is(target('TABLE live_refs ORDER BY id'), "1|alpha|\n2|alpha|alpha",
 	'DEP-06.equal@rows reference equality works through bootstrap, ALTER and refresh');
+my ($rc, undef, $err) = $b->psql('postgres', q{
+BEGIN; UPDATE live_refs SET other='beta' WHERE id=2; ROLLBACK});
+ok($rc && $err =~ /value for domain named violates check constraint/,
+	'DEP-06.equal@enforced the added column rejects a different reference') or diag($err);
 
 # Preflight a domain defined differently on B, then repair and retry while
 # keeping B's additional, portable table CHECK in place.
@@ -63,7 +67,10 @@ my $create = 'CREATE DOMAIN shared_ref AS regclass; CREATE TABLE existing(id int
 source("$create; CREATE TABLE payments(id int PRIMARY KEY); SELECT ddlsync.register_table('payments')");
 target("$create; ALTER DOMAIN shared_ref ADD $order");
 my $report = "\\set table public.existing\n\\i tools/schema.sql";
-isnt(target($report), source($report), 'DEP-06.report@diff identifies the extra domain rule before enrollment');
+my $local = target($report);
+isnt($local, source($report), 'DEP-06.report@diff identifies the extra domain rule before enrollment');
+like($local, qr/"type public\.shared_ref", "domain constraints", .*VALUE.*oid.*<.*beta.*regclass/,
+	'DEP-06.report@rule the report shows the domain and its OID comparison');
 target('ALTER TABLE existing ADD CONSTRAINT local_ref CHECK ((ref::named) IS NOT NULL)');
 $a->wait_for_catchup('sales');
 my $offset = -s $b->logfile;

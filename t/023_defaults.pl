@@ -46,6 +46,11 @@ SELECT column_default IS NULL, pg_get_serial_sequence('tickets', 'removed') IS N
 FROM information_schema.columns
 WHERE table_schema = 'public' AND table_name = 'tickets' AND column_name = 'removed'}),
 	't|t|t', 'MIX-10.drop-default@catalog retains ownership without recreating a default');
+is($sub->safe_psql('postgres', q{
+BEGIN;
+INSERT INTO tickets (id, "short Ref", modified, untouched) VALUES (10, 12, 42, 10)
+RETURNING removed IS NULL;
+ROLLBACK}), 't', 'MIX-10.drop-default@insert omitting the column locally does not invoke its sequence');
 is($pub->safe_psql('postgres', q{SELECT count(*) FROM ddlsync.ddl_channel
 WHERE ddl_sql LIKE '%SET DEFAULT %nextval(%'}), '0',
 	'ordinary serial columns need no extra SET DEFAULT');

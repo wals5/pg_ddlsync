@@ -143,6 +143,8 @@ is($pub->safe_psql('postgres', 'SELECT count(*) FROM orders'), '1', 'TX-06.denie
 $pub->safe_psql('postgres', "GRANT TRUNCATE ON orders TO operator_role; $truncate");
 $pub->wait_for_catchup('s');
 is($sub->safe_psql('postgres', $counts), '0|0', 'TX-06.delegated@rows publisher TRUNCATE still replicates');
+is($sub->safe_psql('postgres', 'TABLE heartbeat ORDER BY id'), "1\n2",
+	'TX-06.delegated@unaffected truncating orders preserves unrelated writes');
 
 $sub->stop;
 $pub->stop;

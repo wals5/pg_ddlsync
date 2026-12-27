@@ -64,6 +64,10 @@ ALTER TABLE invoice ALTER COLUMN total SET EXPRESSION AS (qty * 90);
 });
 $actual = $right->safe_psql('postgres', $report);
 isnt($actual, $expected, 'definition drift changes the report');
+like($expected, qr/"public.invoice", "column due", "default", .*2025-01-02/,
+	'OPS-02.wrong-default@original baseline identifies the expected date');
+like($expected, qr/"public.invoice", "column total", "generated stored", .*price\(qty\)/,
+	'OPS-02.different-formula@original baseline retains the function call');
 like($actual, qr/"public.invoice", "column due", "default", .*2025-02-01/,
 	'OPS-02.wrong-default@value date mismatch is located by table, column and property');
 like($actual, qr/"public.invoice", "column total", "generated stored", .*90/,

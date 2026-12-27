@@ -65,6 +65,8 @@ my ($timeout, undef, $reason) = $sub->psql('postgres', $early);
 isnt($timeout, 0, 'START-01.base@timeout the verification wait is bounded');
 like($reason, qr/statement timeout/, 'START-01.base@diagnostic a missing table waits without a premature SELECT');
 
+is($sub->safe_psql('postgres', q{SELECT to_regnamespace('app') IS NULL}), 't',
+	'JOIN-01.schema-missing@before the target has no application schema');
 # Start before the schema exists so the first lookup always misses.
 my $reader = $sub->background_psql('postgres');
 my $pid = $reader->query_safe('SELECT pg_backend_pid()');
@@ -118,6 +120,10 @@ INSERT INTO app.payments VALUES (1)});
 $pub->wait_for_catchup('sub_demo');
 is($sub->safe_psql('postgres', 'SELECT * FROM app.payments'), '1',
 	'JOIN-01.schema-exists@rows the next table and payment reach the same schema');
+
+is($sub->safe_psql('postgres', q{SELECT relid::regclass FROM ddlsync.managed_tables
+ORDER BY relid::regclass::text}), "app.payments\napp.vip_orders",
+	'JOIN-01.schema-exists@registry both tables remain registered in the same schema');
 
 # Reconnect to the same quiescent publisher to isolate the effect of
 # retiring the old subscription. The dump/restore test changes publishers.

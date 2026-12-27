@@ -19,6 +19,8 @@ my $c = node('c', $table);
 subscribe($a, $b, 'ab');
 my $check = q{SELECT ddlsync.check_downstream('orders')};
 is($b->safe_psql('postgres', $check), 'f', 'ROUTE-09.terminal@coverage no outgoing stream on a terminal node');
+is($a->safe_psql('postgres', $check), 't',
+	'ROUTE-09.terminal@upstream the publisher still has a covered route to the terminal');
 subscribe($b, $c, 'bc', 'p_down', 'WITH (streaming = off)');
 is($a->safe_psql('postgres', $check), 't', 'first hop is covered');
 my ($ret, $out, $err) = $b->psql('postgres', $check);

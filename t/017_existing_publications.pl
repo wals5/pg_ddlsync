@@ -72,6 +72,17 @@ is($pub->safe_psql('postgres', q{
 SELECT tablename FROM pg_publication_tables WHERE pubname = 'schema_orders' ORDER BY 1}),
 	"child\neast\norders\nparent", 'START-03.schema@members retains the business schema');
 
+# Identical current membership would not reveal a schema flattened into
+# an explicit list during extension installation.
+my ($explicit, $schema) = split /\n/, $pub->safe_psql('postgres', q{
+BEGIN;
+CREATE TABLE later (id int);
+SELECT count(*) FROM pg_publication_tables WHERE pubname='explicit_orders' AND tablename='later';
+SELECT count(*) FROM pg_publication_tables WHERE pubname='schema_orders' AND tablename='later';
+ROLLBACK});
+is($explicit, '0', 'START-03.explicit@later an unrelated new table stays out');
+is($schema, '1', 'START-03.schema@later a new table joins the schema publication');
+
 $sub->safe_psql('postgres', 'CREATE SEQUENCE seq');
 $sub->safe_psql('postgres', q{
 ALTER SUBSCRIPTION live ADD PUBLICATION p_ddl, explicit_orders, schema_orders, "All tables"});
