@@ -9,7 +9,7 @@ use PostgreSQL::Test::Utils;
 use Test::More ();
 use Time::HiRes qw(time usleep);
 
-our @EXPORT_OK = qw(node subscribe wait_ready wait_channel check_payment failover_standby);
+our @EXPORT_OK = qw(node subscribe wait_ready wait_channel wait_payment check_payment failover_standby);
 
 sub node
 {
@@ -90,41 +90,56 @@ SELECT EXISTS (
 	  or die "the new sender on $name did not start streaming p_ddl";
 }
 
-# The caller commits a unique payment after each migration. A disabled
-# subscription should fail the test promptly instead of timing out.
+# Poll only while a marker can still arrive. A zero timeout allows one
+# observation before reporting a missing table or pending row.
+sub wait_payment
+{
+	my ($sub, $name, $marker, $timeout) = @_;
+	$timeout //= $PostgreSQL::Test::Utils::timeout_default;
+	my $deadline = time + $timeout;
+	my $delay = 2_000;
+	my $subscription = qq{FROM pg_subscription s
+LEFT JOIN pg_subscription_rel r ON r.srsubid = s.oid AND r.srrelid = to_regclass('public.payments')
+WHERE subname = '$name'
+  AND subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())};
+	# Check the mapping and marker in the same snapshot as subenabled.
+	my $read = qq{
+SELECT CASE WHEN NOT subenabled THEN 'disabled'
+            WHEN srsubstate IS NULL THEN 'unmapped'
+            WHEN srsubstate <> 'r' THEN 'not ready'
+            ELSE (SELECT CASE count(*) WHEN 0 THEN 'pending' WHEN 1 THEN 'arrived'
+                         ELSE 'duplicate' END FROM public.payments WHERE id = $marker)
+       END $subscription};
+	# Before bootstrap, even parsing the table reference would end a psql
+	# session with ON_ERROR_STOP. Stop probing for the table once it exists.
+	my $sql = qq{
+SELECT to_regclass('public.payments') IS NOT NULL AS ddlsync_has_payments \\gset
+\\if :ddlsync_has_payments
+$read;
+\\else
+SELECT CASE WHEN subenabled THEN 'no table' ELSE 'disabled' END $subscription;
+\\endif};
+	while (1)
+	{
+		my $state = $sub->can('query_safe')
+		  ? $sub->query_safe($sql, verbose => 0)
+		  : $sub->safe_psql('postgres', $sql);
+		return 'no subscription' if $state eq '';
+		return $state unless $state eq 'pending' || $state eq 'no table';
+		die "timed out waiting for payment $marker on $name ($state)" if time >= $deadline;
+		$sql = $read if $state eq 'pending';
+		usleep($delay);
+		$delay *= 2 if $delay < 64_000;
+	}
+}
+
+# The caller commits a unique payment after each migration.
 sub check_payment
 {
 	my ($sub, $name, $marker, $label) = @_;
-	my $payment = "SELECT count(*) FROM public.payments WHERE id = $marker";
-	# Matrix loops pass an existing session after the payments table is ready.
-	# Read the count and subscription state in the same snapshot on each try.
-	my $sql = qq{SELECT subenabled, ($payment)
-FROM pg_subscription WHERE subname = '$name'};
-	my $state;
-	if ($sub->can('query_safe'))
-	{
-		my $deadline = time + $PostgreSQL::Test::Utils::timeout_default;
-		my $delay = 2_000;
-		while (1)
-		{
-			$state = $sub->query_safe($sql, verbose => 0);
-			last if $state ne 't|0';
-			die "timed out waiting for payment $marker on $name" if time >= $deadline;
-			usleep($delay);
-			$delay *= 2 if $delay < 64_000;
-		}
-	}
-	else
-	{
-		# A fresh subscriber may still be creating the table.
-		$sub->poll_query_until('postgres', qq{
-SELECT NOT subenabled OR ($payment) = 1
-FROM pg_subscription WHERE subname = '$name'})
-		  or die "timed out waiting for payment $marker on $name";
-		$state = $sub->safe_psql('postgres', $sql);
-	}
-	Test::More::is($state, 't|1', $label // "payment $marker arrived once")
-	  or Test::More::BAIL_OUT("apply stopped on $name");
+	my $state = wait_payment($sub, $name, $marker);
+	Test::More::is($state, 'arrived', $label // "payment $marker arrived once")
+	  or Test::More::BAIL_OUT("payment $marker on $name: $state");
 }
 
 1;
