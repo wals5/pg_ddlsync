@@ -1495,6 +1495,17 @@ anonymous_row_has_reference(Node *node, void *context)
 		return false;
 	if (IsA(node, RowExpr))
 		return ordered_values_have_references(castNode(RowExpr, node)->args);
+	/* The predicate is checked independently by contains_local_oid. */
+	if (IsA(node, CaseExpr))
+	{
+		CaseExpr   *expr = castNode(CaseExpr, node);
+		ListCell   *lc;
+
+		foreach(lc, expr->args)
+			if (anonymous_row_has_reference((Node *) lfirst_node(CaseWhen, lc)->result, context))
+				return true;
+		return anonymous_row_has_reference((Node *) expr->defresult, context);
+	}
 	return expression_tree_walker(node, anonymous_row_has_reference, context);
 }
 
