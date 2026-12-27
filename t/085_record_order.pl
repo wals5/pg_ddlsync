@@ -80,6 +80,8 @@ for my $spec (
 	['contains', 'bool', 'ref_span(a,NULL) @> b', 'REF-13'],
 	['bounds', 'regclass', q{lower(ref_spans(ref_span(a,a,'[]'),ref_span(b,b,'[]')))}, 'REF-13'],
 	['column', 'bool', 'span @> b', 'REF-13'],
+	['anyrange', 'bool', 'b <@ ANY (ARRAY[span])', 'REF-13'],
+	['condition', 'int', 'btrecordcmp(CASE WHEN record_lt(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(1))', 'REF-14'],
 	['branch', 'int', 'btrecordcmp(CASE WHEN id=1 THEN ROW(a) ELSE ROW(b) END,ROW(b))', 'REF-14'],
 	['function', 'int', 'btrecordcmp(rec(a),rec(b))', 'REF-15'],
 	['funcarray', 'bool', 'ARRAY[rec(a)] < ARRAY[rec(b)]', 'REF-15'],
@@ -106,7 +108,7 @@ ALTER TABLE items
     ADD pair_lt bool GENERATED ALWAYS AS (((x).n,id) < ((y).n,id+1)) STORED,
     ADD inside bool GENERATED ALWAYS AS (int4range(1,id+1) @> (x).n) STORED,
     ADD choice int GENERATED ALWAYS AS
-        (btrecordcmp(CASE WHEN record_eq(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(3))) STORED,
+        (btrecordcmp(CASE WHEN record_eq(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(1))) STORED,
     ADD outrank int GENERATED ALWAYS AS (btrecordcmp(recint(a),recint(b))) STORED,
     ADD sorted amount[] GENERATED ALWAYS AS (array_sort(ARRAY[ROW((x).n)::amount,ROW((y).n)::amount])) STORED;
 SELECT ddlsync.refresh_table('items');
@@ -120,7 +122,7 @@ for my $node ($pub, $sub)
 	is($node->safe_psql('postgres', 'SELECT id,inside FROM items ORDER BY id'),
 		"1|f\n2|t", 'REF-13.numeric@' . $node->name . ' ordinary range containment');
 	is($node->safe_psql('postgres', 'SELECT id,choice FROM items ORDER BY id'),
-		"1|-1\n2|-1", 'REF-14.numeric@' . $node->name . ' CASE compares numeric record results');
+		"1|1\n2|0", 'REF-14.numeric@' . $node->name . ' CASE compares numeric record results');
 	is($node->safe_psql('postgres', 'SELECT id,outrank FROM items ORDER BY id'),
 		"1|-1\n2|0", 'REF-15.numeric@' . $node->name . ' numeric OUT fields with a regclass input');
 	is($node->safe_psql('postgres', 'SELECT id,cmp,span_cmp,sorted FROM items ORDER BY id'),
