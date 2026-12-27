@@ -14,6 +14,7 @@ die 'PG_DDLSYNC_SCALE must be smoke or full'
   unless $mode eq 'smoke' || $mode eq 'full';
 my $tables = $mode eq 'full' ? 10000 : 20;
 my $width = 64;
+my $last_attnum = $width + 1;  # id is column 1, v1 is column 2
 my $pub = node('source', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $sub = node('sink');
 subscribe($pub, $sub, 'scale', undef, 'WITH (disable_on_error = true)');
@@ -54,8 +55,12 @@ JOIN ddlsync.managed_tables m ON m.relid = to_regclass('wide_' || i)
 JOIN pg_attribute a ON a.attrelid=m.relid AND a.attname='fee' AND a.attnotnull
 JOIN pg_attrdef d ON d.adrelid=m.relid AND d.adnum=a.attnum
 WHERE pg_get_expr(d.adbin,d.adrelid) = i::text
-  AND (SELECT count(*) FROM pg_index k WHERE k.indrelid=m.relid AND k.indisvalid) = 3
-}), "$tables\n$tables", "LOAD-05.$name\@metadata registrations, defaults and valid indexes");
+  AND (SELECT count(*) = 3
+          AND bool_or(k.indisprimary AND k.indkey = '1')
+          AND bool_or(NOT k.indisunique AND k.indkey = '2')
+          AND bool_or(NOT k.indisunique AND k.indnkeyatts = 2 AND k.indkey = '$last_attnum 2')
+       FROM pg_index k WHERE k.indrelid=m.relid AND k.indisvalid)
+}), "$tables\n$tables", "LOAD-05.$name\@metadata registrations, defaults and valid indexes with ordered keys");
 	is($node->safe_psql('postgres', qq{
 SELECT format(\$sql\$
     SELECT 'wide_%1\$s' FROM wide_%1\$s
