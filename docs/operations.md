@@ -160,6 +160,39 @@ If the workload owner agrees to turn off two-phase replication, pause new prepar
 
 For a compatible running subscription without a channel, [attach `p_ddl`](../README.md#common-topologies) with the default refresh. Wait for the new sender and run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on a published table.
 
+## Replace a publication
+
+A subscription that restarts with a shorter publication list can skip older transactions that still depended on the removed name. The route checks and `streaming` status alone cannot detect that backlog. Follow these steps on each affected link with the original slot and replication origin intact.
+
+1. Keep the old publication. Add the replacement alongside it, wait for the sender to use both names and check that the affected mappings are READY. Pause writes, migrations and other route changes for these tables. Wait for in-flight transactions to finish, including prepared transactions. On a relay, also drain the upstream link.
+2. On the direct publisher, record the cutoff, then commit a marker on the existing subscription. In psql with autocommit, use a registered table that the subscriber receives.
+
+```sql
+SELECT pg_current_wal_insert_lsn() AS cutoff \gset
+\echo :cutoff
+SELECT ddlsync.refresh_table('app.orders');
+```
+
+3. On the subscriber, use the exact value printed in step 2. Wait for `caught_up` to be true. A missing row or a null result means progress has not been established. Run the ALTER outside a transaction with default refresh.
+
+```sql
+\prompt 'Publisher cutoff LSN: ' cutoff
+SELECT o.remote_lsn, o.remote_lsn >= :'cutoff'::pg_lsn AS caught_up
+FROM pg_subscription s
+JOIN pg_replication_origin_status o ON o.external_id = 'pg_' || s.oid
+WHERE s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND s.subname = 'sub_demo';
+
+ALTER SUBSCRIPTION sub_demo DROP PUBLICATION p_old
+    WITH (ddlsync_cutoff = :'cutoff');
+```
+
+4. Check the remaining mappings and wait for the sender to use the new list. Verify the expected rows and definitions on each subscriber before retiring the old publication on the publisher and resuming writes.
+
+The option is consumed once by pg_ddlsync. It is required for both DROP and SET when removing names from a subscription carrying `p_ddl`. A missing or unreached cutoff raises `55000`. An empty registry is insufficient because a registration may still be queued. If no registered table remains, use a replicated business write as the marker and verify its arrival. To detach `p_ddl`, first unregister all managed tables and verify replay.
+
+The subscriber can check only the supplied LSN against its own origin. It cannot tell whether the cutoff is stale, belongs to another publisher or excludes a later write. If writes resume, start again with a fresh cutoff. If the link has been recreated or changes were already skipped, [compare definitions](#compare-definitions) and reconcile the rows before switching.
+
 ## Before registration
 
 For a table that already exists on both sides, [compare definitions](#compare-definitions) with `-v table=public.orders` before the first copy or registration. Reconcile differences that affect writes. For example, an extra subscriber CHECK can accept every initial row and stop a later update. Registration and refresh check the column layout and generated formulas, while existing defaults, constraints and indexes stay in place.

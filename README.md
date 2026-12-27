@@ -194,9 +194,11 @@ With the default settings, at least one active `pgoutput` stream must subscribe 
 
 The publisher checks the active senders' `START_REPLICATION` commands before writing the registry or channel. Keep `track_activities` enabled and allow enough space in `track_activity_query_size` for the full command, including long publication lists. If any sender's publication list cannot be verified, registration fails with the slot name and a configuration hint. Recheck coverage when changing subscriptions after registration.
 
-On the publisher, each subscriber must keep at least one of its current publications covering the registered table. Renaming a publication also removes its old name. To replace a route, add the new publication to the affected subscriptions first and wait for streaming. If a slot is offline or its publications cannot be verified, reconnect it before removing the redundant route.
+Keep at least one publication covering each registered table on every intended subscriber. Renaming a publication also removes its old name. Add the replacement first and [drain the old route](./docs/operations.md#replace-a-publication) before removing it. A streaming sender can still have an apply backlog.
 
-On the subscriber, keep the default refresh when removing publications so PostgreSQL can verify the remaining table mappings. To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
+**Change for existing scripts.** On a subscription that already includes `p_ddl`, a `DROP PUBLICATION` or a `SET PUBLICATION` that removes names now requires `WITH (ddlsync_cutoff = '…')` on that statement. This applies even when the local registry is empty. Use a fresh publisher LSN after pausing writes. Keep the default refresh so PostgreSQL can verify the remaining mappings. Adding names alone needs no cutoff.
+
+To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it before detaching. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
 
 ### Adding a subscriber to a registered table
 

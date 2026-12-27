@@ -77,6 +77,7 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS id int,
 CREATE INDEX IF NOT EXISTS orders_pkey ON orders(id);
 INSERT INTO orders VALUES(4);
 PREPARE TRANSACTION 'noop'});
+my $cutoff = $pub->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
 $pub->safe_psql('postgres', q{COMMIT PREPARED 'noop'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3\n4",
@@ -104,7 +105,8 @@ BEGIN;
 $sales
 COMMENT ON TABLE orders IS 'pending';
 ALTER PUBLICATION p_biz DROP TABLE orders});
-$shop->safe_psql('postgres', 'ALTER SUBSCRIPTION sales DROP PUBLICATION p_extra WITH (copy_data=false)');
+$shop->safe_psql('postgres', qq{
+ALTER SUBSCRIPTION sales DROP PUBLICATION p_extra WITH (copy_data=false, ddlsync_cutoff='$cutoff')});
 wait_sales_route('false');
 my ($result) = $change->query("COMMIT;\n\\echo :SQLSTATE");
 $change->quit;

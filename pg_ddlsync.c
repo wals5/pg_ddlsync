@@ -63,6 +63,7 @@
 #include "parser/parse_collate.h"
 #include "parser/parse_type.h"
 #include "parser/parser.h"
+#include "replication/origin.h"
 #include "replication/slot.h"
 #include "replication/walsender.h"
 #include "replication/walsender_private.h"
@@ -88,6 +89,7 @@
 #include "utils/memutils.h"
 #include "utils/multirangetypes.h"
 #include "utils/pg_locale.h"
+#include "utils/pg_lsn.h"
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/snapmgr.h"
@@ -3510,6 +3512,50 @@ pub_list_has_channel_pub(List *publications)
 	return false;
 }
 
+/*
+ * Apply restarts with the new publication list, even for older WAL. The
+ * caller supplies a fresh publisher cutoff after quiescing writes. Compare
+ * it with applied progress, not the sender's latest reported WAL position.
+ */
+static void
+check_subscription_cutoff(AlterSubscriptionStmt *as, Oid subid)
+{
+	DefElem    *option = find_defelem(as->options, "ddlsync_cutoff");
+	char		origin[NAMEDATALEN];
+	XLogRecPtr	cutoff;
+	XLogRecPtr	applied;
+
+	if (option == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("removing publications requires ddlsync_cutoff"),
+				 errhint("Pause writes on the publisher, record pg_current_wal_insert_lsn(), replicate a marker and supply the recorded LSN in WITH (ddlsync_cutoff = '...').")));
+
+	/* Consume the extension option before core validates its own options. */
+	as->options = list_delete_ptr(as->options, option);
+	if (find_defelem(as->options, "ddlsync_cutoff"))
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("conflicting or redundant options"),
+				 errdetail("Specify ddlsync_cutoff only once.")));
+
+	cutoff = pg_lsn_in_safe(defGetString(option), NULL);
+	if (XLogRecPtrIsInvalid(cutoff))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("ddlsync_cutoff must be a valid nonzero LSN")));
+
+	ReplicationOriginNameForLogicalRep(subid, InvalidOid, origin, sizeof(origin));
+	applied = replorigin_get_progress(replorigin_by_name(origin, false), false);
+	if (applied < cutoff)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("subscription has not reached ddlsync_cutoff"),
+				 errdetail("Subscription \"%s\" has applied through %X/%08X, cutoff is %X/%08X.",
+						   as->subname, LSN_FORMAT_ARGS(applied), LSN_FORMAT_ARGS(cutoff)),
+				 errhint("Keep the old publications until the subscription has applied the marker.")));
+}
+
 static void
 check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 {
@@ -3655,30 +3701,29 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 			bool		detach = as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION
 				? lists_channel : !lists_channel;
 			DefElem    *refresh = find_defelem(as->options, "refresh");
-			Relation	regrel;
-			bool		empty;
 
-			/* With refresh, core will compute the remaining routes below. */
-			if (!detach && (!refresh || defGetBoolean(refresh)))
-				return;
+			if (detach || (refresh && !defGetBoolean(refresh)))
+			{
+				Relation	regrel = table_open(registry, AccessShareLock);
+				bool		empty = relation_is_empty(regrel);
 
-			regrel = table_open(registry, AccessShareLock);
-			empty = relation_is_empty(regrel);
-			table_close(regrel, AccessShareLock);
-			if (empty)
-				return;
+				table_close(regrel, AccessShareLock);
+				if (!empty && detach)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
+									as->subname),
+							 errhint("Unregister or drop managed tables before detaching p_ddl.")));
+				if (!empty)
+					ereport(ERROR,
+							(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							 errmsg("cannot verify registered tables on subscription \"%s\" with refresh = false",
+									as->subname),
+							 errhint("Keep the default refresh when removing publications.")));
+			}
 
-			if (detach)
-				ereport(ERROR,
-						(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						 errmsg("cannot detach p_ddl from subscription \"%s\" while tables are registered in pg_ddlsync",
-								as->subname),
-						 errhint("Unregister or drop managed tables before detaching p_ddl.")));
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-					 errmsg("cannot verify registered tables on subscription \"%s\" with refresh = false",
-							as->subname),
-					 errhint("Keep the default refresh when removing publications.")));
+			/* Even the first registration can still be queued. */
+			check_subscription_cutoff(as, subid);
 		}
 	}
 }
@@ -5593,7 +5638,7 @@ needs_private_tree(Node *stmt)
 		return castNode(CreatePublicationStmt, stmt)->for_all_tables;
 	if (IsA(stmt, AlterPublicationStmt))
 		return castNode(AlterPublicationStmt, stmt)->for_all_tables;
-	return IsA(stmt, CreateSubscriptionStmt);
+	return IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt);
 }
 
 static void
