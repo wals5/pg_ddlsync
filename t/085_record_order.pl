@@ -24,6 +24,8 @@ CREATE FUNCTION rec(v regclass, OUT val regclass, OUT n int) RETURNS record
     LANGUAGE sql IMMUTABLE AS 'SELECT v, 1';
 CREATE FUNCTION recint(v regclass, OUT val int, OUT n int) RETURNS record
     LANGUAGE sql IMMUTABLE AS $$SELECT CASE WHEN v='public.alpha'::regclass THEN 1 ELSE 2 END, 1$$;
+CREATE FUNCTION wrap(v anyelement, z int DEFAULT 1, OUT val anyelement, OUT seq int) RETURNS record
+    LANGUAGE sql IMMUTABLE AS 'SELECT v, z';
 CREATE FUNCTION mystery(v regclass) RETURNS record
     LANGUAGE sql IMMUTABLE AS 'SELECT ROW(v,1)'};
 source($functions);
@@ -85,6 +87,9 @@ for my $spec (
 	['branch', 'int', 'btrecordcmp(CASE WHEN id=1 THEN ROW(a) ELSE ROW(b) END,ROW(b))', 'REF-14'],
 	['function', 'int', 'btrecordcmp(rec(a),rec(b))', 'REF-15'],
 	['funcarray', 'bool', 'ARRAY[rec(a)] < ARRAY[rec(b)]', 'REF-15'],
+	['positional', 'int', 'btrecordcmp(wrap(a,1),wrap(b,1))', 'REF-16'],
+	['named', 'int', 'btrecordcmp(wrap(z=>1,v=>a),wrap(z=>1,v=>b))', 'REF-16'],
+	['omitted', 'int', 'btrecordcmp(wrap(v=>a),wrap(v=>b))', 'REF-16'],
 	['unknown', 'int', 'btrecordcmp(mystery(a),mystery(b))', 'REF-15'],
 	['domain', 'bool', 'record_lt(x::wrapped_ref, y::wrapped_ref)'],
 	['least', 'wrapped', 'least(x,y)'],
@@ -109,6 +114,7 @@ ALTER TABLE items
     ADD inside bool GENERATED ALWAYS AS (int4range(1,id+1) @> (x).n) STORED,
     ADD choice int GENERATED ALWAYS AS
         (btrecordcmp(CASE WHEN record_eq(ROW(a),ROW(b)) THEN ROW(1) ELSE ROW(2) END,ROW(1))) STORED,
+    ADD poly int GENERATED ALWAYS AS (btrecordcmp(wrap(z=>1,v=>(x).n),wrap(v=>(y).n))) STORED,
     ADD outrank int GENERATED ALWAYS AS (btrecordcmp(recint(a),recint(b))) STORED,
     ADD sorted amount[] GENERATED ALWAYS AS (array_sort(ARRAY[ROW((x).n)::amount,ROW((y).n)::amount])) STORED;
 SELECT ddlsync.refresh_table('items');
@@ -123,6 +129,8 @@ for my $node ($pub, $sub)
 		"1|f\n2|t", 'REF-13.numeric@' . $node->name . ' ordinary range containment');
 	is($node->safe_psql('postgres', 'SELECT id,choice FROM items ORDER BY id'),
 		"1|1\n2|0", 'REF-14.numeric@' . $node->name . ' CASE compares numeric record results');
+	is($node->safe_psql('postgres', 'SELECT id,poly FROM items ORDER BY id'),
+		"1|1\n2|0", 'REF-16.numeric@' . $node->name . ' numeric OUT with reordered and omitted inputs');
 	is($node->safe_psql('postgres', 'SELECT id,outrank FROM items ORDER BY id'),
 		"1|-1\n2|0", 'REF-15.numeric@' . $node->name . ' numeric OUT fields with a regclass input');
 	is($node->safe_psql('postgres', 'SELECT id,cmp,span_cmp,sorted FROM items ORDER BY id'),

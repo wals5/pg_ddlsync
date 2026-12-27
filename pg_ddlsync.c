@@ -1493,6 +1493,25 @@ types_have_references(List *types)
 	return false;
 }
 
+/* Polymorphic OUT types are resolved by argument position, before planning. */
+static TupleDesc
+ordered_record_desc(Node *value)
+{
+	FuncExpr	call;
+	HeapTuple	proc;
+
+	if (!IsA(value, FuncExpr))
+		return get_expr_result_tupdesc(value, true);
+
+	call = *castNode(FuncExpr, value);
+	proc = SearchSysCache1(PROCOID, ObjectIdGetDatum(call.funcid));
+	if (!HeapTupleIsValid(proc))
+		elog(ERROR, "cache lookup failed for function %u", call.funcid);
+	call.args = expand_function_arguments(call.args, false, call.funcresulttype, proc);
+	ReleaseSysCache(proc);
+	return get_expr_result_tupdesc((Node *) &call, true);
+}
+
 /*
  * Anonymous records have no type OID for their fields. Follow only the
  * result expressions, leaving conditions to contains_local_oid. For a
@@ -1530,7 +1549,7 @@ queue_ordered_value(List *types, Node *value)
 
 		if (IsA(value, Const) && castNode(Const, value)->constisnull)
 			return types;
-		desc = get_expr_result_tupdesc(value, true);
+		desc = ordered_record_desc(value);
 		if (desc == NULL)
 			return list_append_unique_oid(types, type);	/* unresolved record */
 		types = queue_column_types(types, desc);
