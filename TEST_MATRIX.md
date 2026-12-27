@@ -438,7 +438,7 @@ Verify that B also defines `DEFAULT 10` and `NOT NULL`. A row sent with 10 does 
 
 ## Checking routine coverage
 
-CI checks all three priorities, using the short P2 workloads. It also runs the [binary upgrade rehearsal](docs/validation.md#upgrade-rehearsal) from 1.1.0. That rehearsal needs a separate installation and is reported independently of matrix counts. For a routine local check after a successful `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command checks every required P0 and P1 observation. It reports missing, duplicate and unknown names. The full matrix requires PostgreSQL built with libxml and ICU, plus installed `en_US.UTF-8` and `de_DE.UTF-8` locales. TAP skips cases whose prerequisites are missing and the checker reports their IDs.
+CI checks all three priorities, using the short P2 workloads. It also runs the [binary upgrade rehearsal](docs/validation.md#upgrade-rehearsal) from 1.1.0. That rehearsal needs a separate installation and is reported independently of matrix counts. For a routine local check after a successful `make check`, run `perl tools/check_matrix.pl` from the extension directory. For a separate build tree, pass its `tmp_check/log` directory as the argument. The command checks every required P0 and P1 observation. It reports malformed case rows, missing, duplicate and unknown names, explicit top-level failures and aborted runs. The TAP runner checks that each test plan completed. The full matrix requires PostgreSQL built with libxml and ICU, plus installed `en_US.UTF-8` and `de_DE.UTF-8` locales. TAP skips cases whose prerequisites are missing and the checker reports their IDs.
 
 To include P2 as in CI, use the following commands from the PostgreSQL source root. The load suite reports timings in the TAP log. Compare results on equivalent machines. There is no fixed latency threshold.
 
@@ -464,6 +464,19 @@ PG_DDLSYNC_LOAD=1 PG_DDLSYNC_SOAK_SECONDS=86400 \
 Four pgbench clients update 1,024 keys. The table owner changes the default and rebuilds an index about every 30 seconds on long runs. One subscriber pauses for half the run or approximately 60 seconds, whichever comes first. Watch disk space and the per-round samples in `contrib/pg_ddlsync/tmp_check/log/regress_log_091_soak`. They report WAL generated since startup of the writers, maximum slot backlog and retention, database size, cumulative PostgreSQL read and write bytes on the publisher, and memory allocated to the persistent DDL session.
 
 Compare the writer, table lock acquisition and migration p50, p95 and p99 latencies, time to replay the queued marker and time to reach the final marker everywhere. Writer latency includes scheduling delay at the requested rate. Long runs sample about 50,000 transactions. The migration measurement includes acquiring the table lock and collecting the memory sample. Set `PG_TEST_TIMEOUT_DEFAULT` in seconds if a single catch-up operation needs more than the TAP timeout. A short run checks the workflow only.
+
+## Reviewing a missed case
+
+For each regression, record the closest existing case and the difference it missed in the issue or pull request. Reproduce it on the previous build. Identify what PostgreSQL changes implicitly, which node sees it, and the first point at which a wrong result is observable. Keep the reproducer and a passing control. Change one nearby condition at a time. Check rollback, retry and the next write where applicable.
+
+| Earlier coverage | What could still go wrong | Additional evidence |
+| --- | --- | --- |
+| DEP-07 and DEP-08 checked new types and explicit expressions. | PostgreSQL can rebuild an existing object and select a different overload during a type change. | DEP-09 covers CHECK, expression and partial indexes, an indexed generated column and an unrelated key. Compare the resolved function as well as its SQL text. |
+| The four-node run counted registrations and checked individual endpoints. | Equal counts can hide swapped recipients. A local-only operation may look absent before apply catches up. | ROUTE-19, REG-04 and REC-20 check names, mappings, later rows, excluded destinations and the former writer. |
+| A unique payment was used to show progress. | An old row can exist before initial copy or after a subscription was replaced. | PROG-01 exercises both connection modes with absent, disabled, copying and healthy subscriptions. |
+| The checker looked for a passing assertion for every parsed case. | A malformed row can disappear before any observations are required. | Mutate the matrix as well as its logs in `t/077_matrix_checker.pl`. Require a diagnostic and keep a valid control. |
+
+Compare changes to table DDL and types with PostgreSQL regression SQL using `python3 .github/regress/check.py`. This inventories syntax. Test implicit work, data and recovery separately in TAP.
 
 ## Adding cases
 

@@ -9,19 +9,45 @@ use utf8;
 my $logdir = shift // 'tmp_check/log';
 my (%rows, %priority, %seen, %checks);
 my @stages;
+my $header;
 
 open my $matrix, '<:encoding(UTF-8)', 'TEST_MATRIX.md' or die "TEST_MATRIX.md: $!";
 while (<$matrix>)
 {
-	next unless /^\|\s*(?:ID|[A-Z]+-\d+)\s*\|/;
+	# Only a header in the current Markdown table defines the case columns.
+	if (!/^\s*\|/)
+	{
+		die "Invalid matrix row at line $.\n"
+		  if /^\s*(?:ID|[A-Z]+-\d+)\s*\|/ || ($header && /\|\s*P\d+\s*\|/);
+		undef $header;
+		next;
+	}
+	if (/^\s*\|(?:\s*:?-+:?\s*\|)+\s*$/)
+	{
+		undef $header if $header && $. != $header + 1;
+		next;
+	}
 	my (undef, $row, $level, undef, @cells) = split /\s*\|\s*/;
+	next unless $header || ($row // '') =~ /^(?:ID|[A-Z]+-\d+)$/
+	  || ($level // '') =~ /^(?:Priority|P\d+)$/;
+	die "Invalid matrix row at line $.\n" unless @cells >= 3;
 	pop @cells;  # Expected result
 	if ($row eq 'ID')
 	{
+		die "Invalid matrix header at line $.\n" unless $level eq 'Priority';
 		die "Missing Checks column\n" unless pop(@cells) eq 'Checks';
-		@stages = $cells[0] eq 'Run' ? () : @cells;
+		@stages = @cells == 1 && $cells[0] eq 'Run' ? () : @cells;
+		my %names;
+		for my $stage (@stages)
+		{
+			die "Invalid matrix stage at line $.: $stage\n"
+			  unless $stage =~ /^[a-z][a-z0-9-]*$/ && !$names{$stage}++;
+		}
+		$header = $.;
 		next;
 	}
+	die "Missing matrix header for $row at line $.\n" unless $header;
+	die "Invalid matrix ID at line $.: $row\n" unless $row =~ /^[A-Z]+-\d+$/;
 	die "Duplicate matrix row $row\n" if $rows{$row}++;
 	die "Invalid priority for $row\n" unless $level =~ /^P[012]$/;
 	my $required = pop @cells;
@@ -40,6 +66,7 @@ while (<$matrix>)
 	{
 		@keys = split /,\s*/, $cells[0];
 	}
+	die "$row: no cases defined\n" unless @keys;
 	for my $key (@keys)
 	{
 		die "Invalid key for $row: $key\n" unless $key =~ /^[a-z][a-z0-9-]*$/;
@@ -74,14 +101,22 @@ while (<$matrix>)
 close $matrix;
 die "No cases found in TEST_MATRIX.md\n" unless %priority;
 
+my $failed = 0;
 opendir my $dir, $logdir or die "$logdir: $! (run the full TAP suite first)\n";
 for my $file (grep { /^regress_log_\d+/ } readdir $dir)
 {
 	open my $log, '<', "$logdir/$file" or die "$file: $!";
 	while (<$log>)
 	{
-		# Exclude diagnostics, skipped assertions and failed tests.
-		s/^(?:\[[^]]+\]\([^)]+\))?\s*//;
+		# An indented failure may belong to a TODO subtest. Its top-level
+		# result determines whether the test failed.
+		s/^\[[^]]+\]\([^)]+\) //;
+		if (/^Bail out!/i || (/^not ok \d+\b/ && !/#\s*TODO\b/i))
+		{
+			print "$file: failed TAP result: $_";
+			$failed = 1;
+		}
+		s/^\s*//;
 		die "$file: a subtest name cannot verify an observation\n"
 		  if /^# Subtest: [A-Z]+-\d+\.[a-z0-9-]+\@/;
 		next unless /^ok \d+ - (.*)/;
@@ -120,4 +155,4 @@ print "Missing observations: @missing_checks\n" if @missing_checks;
 print "Duplicate observations: @duplicate\n" if @duplicate;
 print "Unknown IDs: @unknown\n" if @unknown;
 print "Missing IDs: @missing\n" if @missing;
-exit(@unknown || @missing || @duplicate ? 1 : 0);
+exit($failed || @unknown || @missing || @duplicate ? 1 : 0);
