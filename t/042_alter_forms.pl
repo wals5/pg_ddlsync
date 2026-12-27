@@ -198,7 +198,8 @@ for my $spec (
 	 qr/operation is not supported for indexes/],
 	['INDEX-03.opclass', 'CREATE INDEX missing_class ON orders USING gist2(pt)',
 	 qr/no default operator class.*gist2/],
-	['INDEX-03.tablespace', 'CREATE INDEX placed ON orders(qty) TABLESPACE pg_default'],
+	['INDEX-03.tablespace', 'CREATE INDEX placed ON orders(qty) TABLESPACE pg_default',
+	 qr/CREATE INDEX.*TABLESPACE.*orders/],
 	['INDEX-03.multiple', 'DROP INDEX spatial, summary'],
 	['INDEX-03.mixed', 'DROP INDEX parent_idx, summary'],
 	['INDEX-03.constraint', 'DROP INDEX orders_pkey RESTRICT', qr/constraint .* requires it/])
@@ -282,6 +283,21 @@ for my $node ($pub, $sub)
 	isnt($rc, 0, 'overlapping booking rejected');
 	like($err, qr/conflicting key.*slots/, 'AMEND-03.period@overlap-' . $node->name . ' rejects overlapping bookings');
 }
+
+# Keep the predicate literal even though it looks like a placement clause.
+$pub->safe_psql('postgres', q{
+SET allow_in_place_tablespaces = on;
+CREATE TABLESPACE fast LOCATION '';
+SET default_tablespace = fast;
+CREATE INDEX by_quantity ON orders(qty DESC) WHERE note <> 'TABLESPACE fast'});
+$a->query_safe('UPDATE orders SET qty = 8 WHERE id = 2');
+progress('INDEX-03.implicit@progress independent payment after index creation');
+my $placement = q{SELECT reltablespace <> 0 FROM pg_class WHERE oid='by_quantity'::regclass};
+is($a->query_safe($placement), 't', 'INDEX-03.implicit@pub uses publisher default_tablespace');
+is($b->query_safe($placement), 'f', 'INDEX-03.implicit@sub uses subscriber placement');
+my $index = q{SELECT pg_get_indexdef('by_quantity'::regclass)};
+is($b->query_safe($index), $a->query_safe($index), 'INDEX-03.implicit@definition same ordering and predicate');
+is($b->query_safe('SELECT qty FROM orders WHERE id = 2'), '8', 'INDEX-03.implicit@write next update arrives');
 
 $a->quit;
 $b->quit;

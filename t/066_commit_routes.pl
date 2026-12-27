@@ -4,7 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe publication_cutoff);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz; CREATE PUBLICATION p_pay');
 $pub->append_conf('postgresql.conf', 'max_prepared_transactions = 10');
@@ -77,7 +77,6 @@ ALTER TABLE orders ADD COLUMN IF NOT EXISTS id int,
 CREATE INDEX IF NOT EXISTS orders_pkey ON orders(id);
 INSERT INTO orders VALUES(4);
 PREPARE TRANSACTION 'noop'});
-my $cutoff = $pub->safe_psql('postgres', 'SELECT pg_current_wal_insert_lsn()');
 $pub->safe_psql('postgres', q{COMMIT PREPARED 'noop'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3\n4",
@@ -88,7 +87,10 @@ SELECT count(*) FROM ddlsync.ddl_channel WHERE table_name = 'orders' AND op_type
 
 # Each removal sees a second route until the other node commits its change.
 $pub->safe_psql('postgres', 'CREATE PUBLICATION p_extra FOR TABLE orders');
-$shop->safe_psql('postgres', 'ALTER SUBSCRIPTION sales ADD PUBLICATION p_extra WITH (copy_data=false)');
+my $cutoff = publication_cutoff($pub, $shop, 'sales',
+	"SELECT ddlsync.refresh_table('orders')");
+$shop->safe_psql('postgres', qq{
+ALTER SUBSCRIPTION sales ADD PUBLICATION p_extra WITH (copy_data=false, ddlsync_cutoff='$cutoff')});
 sub wait_sales_route
 {
 	my ($extra) = @_;
@@ -99,6 +101,8 @@ SELECT EXISTS (SELECT FROM pg_stat_replication r JOIN pg_stat_activity a USING (
 	  or die 'sales sender did not adopt the new publication list';
 }
 wait_sales_route('true');
+$cutoff = publication_cutoff($pub, $shop, 'sales',
+	"SELECT ddlsync.refresh_table('orders')");
 my $change = $pub->background_psql('postgres', on_error_stop => 0);
 $change->query_safe(qq{
 BEGIN;

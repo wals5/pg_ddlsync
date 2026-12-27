@@ -3,7 +3,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe wait_ready);
+use t::DDLSync qw(node subscribe wait_ready publication_cutoff);
 
 sub rejected
 {
@@ -68,7 +68,8 @@ is($sub->safe_psql('postgres', $inventory),
 	'rejections preserve subscription settings and the inventory identifies the active channel');
 $sub->safe_psql('postgres', 'DROP SUBSCRIPTION s');
 $sub->safe_psql('postgres', 'ALTER SUBSCRIPTION native ENABLE');
-$sub->safe_psql('postgres', $attach);
+my $cutoff = publication_cutoff($pub, $sub, 'native', 'INSERT INTO payments VALUES (2)');
+$sub->safe_psql('postgres', "$attach WITH (ddlsync_cutoff = '$cutoff')");
 wait_ready($pub, $sub, 'native');
 $pub->poll_query_until('postgres', q{SELECT ddlsync.check_downstream('payments')})
   or die 'waiting for the new sender to include p_ddl';

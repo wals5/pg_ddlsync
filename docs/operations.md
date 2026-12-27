@@ -22,7 +22,8 @@ The report is read-only. It shows the incoming channel subscription, local table
 
 - **Incoming** — `no incoming channel` is normal on a publisher. Unrelated native subscriptions do not count. For `disabled`, check why it was disabled before enabling it. For `stopped`, check worker capacity and PostgreSQL logs. For `waiting for lock`, check the blocking transaction.
 - **Mappings** — `local only` means there is no channel subscription. A `ready` mapping can exist even with a stopped worker. Wait for `sync pending` to finish. For `missing mapping`, verify publication membership and reconcile any missed changes before resuming migrations. The channel itself has no registration timestamp. A terminal node usually has no local business publications.
-- **Progress** — An idle worker can show unknown or unequal positions. Run the report again after a published write. Compare the worker's received position with the subscription origin's applied position. Check cumulative apply and table sync errors, and `confl_update_missing` for updates that could not find their target row. Positions cover the whole subscription. They cannot identify the last DDL applied or prove schema parity. A terminal subscriber stores no channel history.
+- **Progress** — An idle worker can show unknown or unequal positions. Run the report again after a published write. Compare the worker's received position with the subscription origin's applied position. Check cumulative apply and table sync errors. Positions cover the whole subscription. They cannot identify the last DDL applied or prove schema parity. A terminal subscriber stores no channel history.
+- **Skipped updates** — Compare `confl_update_missing` and `confl_update_deleted` with their previous values. PostgreSQL counts an update to an absent row as missing. With `track_commit_timestamp` and `retain_dead_tuples` enabled, it can instead count a concurrent deletion by another origin as deleted. In either case apply can skip the update and deliver later rows without an error. [Reconcile affected rows](#did-replay-already-pass-the-change) before resuming writes.
 - **Outgoing** — Match slot names to subscribers. Check connectivity and `wal_status` for an inactive slot. The list includes unrelated `pgoutput` streams. Verify coverage at each hop separately. Never compare LSNs from different publishers.
 
 `unknown` means the local catalog or statistics view supplied no value.
@@ -158,22 +159,29 @@ If the workload owner agrees to turn off two-phase replication, pause new prepar
 
 **Only for this two-phase change**, wait for catch-up, disable the subscription and wait for its workers to exit and its publisher slot to become inactive. Recheck prepared transactions. With none outstanding, run `ALTER SUBSCRIPTION existing_sub SET (two_phase = false);` separately, then `ALTER SUBSCRIPTION existing_sub ENABLE;` and verify replication resumes.
 
-For a compatible running subscription without a channel, [attach `p_ddl`](../README.md#common-topologies) with the default refresh. Wait for the new sender and run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on a published table.
+For a compatible running subscription without a channel, set `streaming = off` and [drain the original route](#replace-a-publication) before [attaching `p_ddl`](../README.md#common-topologies) with the default refresh. Wait for the new sender and run [`ddlsync.check_downstream`](../README.md#checking-a-cascade) on a published table.
 
 ## Replace a publication
 
-A subscription that restarts with a shorter publication list can skip older transactions that still depended on the removed name. The route checks and `streaming` status alone cannot detect that backlog. Follow these steps on each affected link with the original slot and replication origin intact.
+When apply restarts it uses the new publication names even for queued WAL. Removing a name can skip pending changes. Adding a name can replay historical DDL against a newly copied table before its registration. Use this procedure for **each** membership change on a subscription carrying `p_ddl`, including the first attachment of `p_ddl` to an existing subscription. Keep the original slot and replication origin intact.
 
-1. Keep the old publication. Add the replacement alongside it, wait for the sender to use both names and check that the affected mappings are READY. Pause writes, migrations and other route changes for these tables. Wait for in-flight transactions to finish, including prepared transactions. On a relay, also drain the upstream link.
-2. On the direct publisher, record the cutoff, then commit a marker on the existing subscription. In psql with autocommit, use a registered table that the subscriber receives.
+1. Keep the old publications. Pause writes, migrations and route changes for the affected tables, including tables about to join. Finish in-flight and prepared transactions. On a relay, drain the upstream link first. Prepare matching target tables for initial copy.
+2. Record the cutoff on the **direct publisher**. Then commit a marker on the **original writer** through the existing route. In A → B → C, take B's cutoff for C and issue the marker on A. A relay cannot call `refresh_table`. Use psql with autocommit.
 
 ```sql
+-- Direct publisher
 SELECT pg_current_wal_insert_lsn() AS cutoff \gset
 \echo :cutoff
+```
+
+For a route already carrying `p_ddl`, use a table registered and received on every hop. A matching refresh advances the subscription origin at commit without changing the registration timestamp. On version 2.0.0 a terminal refresh can leave the origin unchanged. For the first attachment, for version 2.0.0 or if no registered table is available, commit a distinct business write that the subscriber receives and verify its arrival. If no marker can traverse the old route, stop. Establish a new subscription from a verified baseline instead of guessing a cutoff.
+
+```sql
+-- Original writer
 SELECT ddlsync.refresh_table('app.orders');
 ```
 
-3. On the subscriber, use the exact value printed in step 2. Wait for `caught_up` to be true. A missing row or a null result means progress has not been established. Run the ALTER outside a transaction with default refresh.
+3. On the subscriber, use the exact value printed in step 2. Wait for `caught_up` to be true. A missing row or a null result means progress has not been established. Run the ALTER outside a transaction with default refresh. For a first attachment, replace `p_new` with `p_ddl`.
 
 ```sql
 \prompt 'Publisher cutoff LSN: ' cutoff
@@ -183,13 +191,19 @@ JOIN pg_replication_origin_status o ON o.external_id = 'pg_' || s.oid
 WHERE s.subdbid = (SELECT oid FROM pg_database WHERE datname = current_database())
   AND s.subname = 'sub_demo';
 
+ALTER SUBSCRIPTION sub_demo ADD PUBLICATION p_new
+    WITH (ddlsync_cutoff = :'cutoff');
+```
+
+4. Wait for the sender to use both names and for new mappings to reach READY. For newly joined registered tables, [refresh their registrations](../README.md#adding-a-subscriber-to-a-registered-table) on the original writer and verify delivery. Compare definitions and rows. For a pure addition the switch is complete.
+5. To replace `p_old`, keep writes paused and **repeat steps 2 and 3 with a fresh cutoff**, substituting the following statement for ADD. Check the remaining mappings and sender list before retiring the old publication on the publisher and resuming writes.
+
+```sql
 ALTER SUBSCRIPTION sub_demo DROP PUBLICATION p_old
     WITH (ddlsync_cutoff = :'cutoff');
 ```
 
-4. Check the remaining mappings and wait for the sender to use the new list. Verify the expected rows and definitions on each subscriber before retiring the old publication on the publisher and resuming writes.
-
-The option is consumed once by pg_ddlsync. It is required for both DROP and SET when removing names from a subscription carrying `p_ddl`. A missing or unreached cutoff raises `55000`. An empty registry is insufficient because a registration may still be queued. If no registered table remains, use a replicated business write as the marker and verify its arrival. To detach `p_ddl`, first unregister all managed tables and verify replay.
+The extension consumes `ddlsync_cutoff` once. An ADD, DROP or SET that changes membership requires the default refresh and a fresh cutoff, even when the registry is empty. A missing or unreached cutoff raises `55000`. To detach `p_ddl`, first unregister all managed tables and verify replay. Creating a new subscription and reordering an unchanged list do not require this option. Retrying a SET with the same names still validates an explicitly supplied cutoff.
 
 The subscriber can check only the supplied LSN against its own origin. It cannot tell whether the cutoff is stale, belongs to another publisher or excludes a later write. If writes resume, start again with a fresh cutoff. If the link has been recreated or changes were already skipped, [compare definitions](#compare-definitions) and reconcile the rows before switching.
 
@@ -198,7 +212,7 @@ The subscriber can check only the supplied LSN against its own origin. It cannot
 For a table that already exists on both sides, [compare definitions](#compare-definitions) with `-v table=public.orders` before the first copy or registration. Reconcile differences that affect writes. For example, an extra subscriber CHECK can accept every initial row and stop a later update. Registration and refresh check the column layout and generated formulas, while existing defaults, constraints and indexes stay in place.
 
 1. On the publisher, wait until all `pgoutput` slots in this database are active and streaming. For the target table, confirm that every subscription carrying its business publication also requests `p_ddl`.
-2. On the subscriber, check for a running apply worker and a ready channel. For an [existing subscription](../README.md#common-topologies), attach the channel with the default refresh and wait for the worker to reconnect. Confirm the new publication list.
+2. On the subscriber, check for a running apply worker and a ready channel. For an [existing subscription](../README.md#common-topologies), confirm the cutoff, attach the channel with the default refresh and wait for the worker to reconnect. Confirm the new publication list.
 3. If the publisher table already contains data, create the matching table on the subscriber and let native initial sync finish **before** registering it. The status report lists registered tables. To check a table that is still joining, run this on the subscriber with your subscription name.
 
 ```sql
@@ -220,16 +234,16 @@ Owned sequences must be logged before registration. When adding an identity to a
 
 A table created with `LIKE ... INCLUDING DEFAULTS` or `INCLUDING ALL` can still reference the template's `serial` sequence. Create that sequence under the same qualified name on every subscriber before registering the copy.
 
-The [schema report](#compare-definitions) compares the identity mode, start, increment, minimum, maximum, cache and cycle settings. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
+The [schema report](#compare-definitions) shows the identity mode, qualified sequence name, start, increment, minimum, maximum, cache and cycle settings for each identity column. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
 
 Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound, including one imposed by narrowing the column type, excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
 
 ### Switch writers on PostgreSQL 19
 
-Keep the subscriber free of local writes. PostgreSQL copies sequence counters on request. After **each** copy, use the [subscription query](#before-registration) to confirm every expected sequence appears with state `r`.
+Keep the subscriber free of local writes. PostgreSQL copies sequence counters by name. Before each copy, [compare definitions](#compare-definitions) and verify that each identity column uses the same qualified sequence on both nodes. If the bindings differ, stop the handoff. Matching counters can still produce duplicate keys. After **each** copy, use the [subscription query](#before-registration) to confirm every expected sequence appears with state `r`.
 
 1. On the publisher, run `CREATE PUBLICATION p_seq FOR ALL SEQUENCES;` once. This includes **all persistent sequences in the database**, even unrelated ones. Before copying, check `pg_publication_sequences` for `p_seq`. Each sequence must have a matching name and definition on the subscriber and be safe to overwrite.
-2. On the subscriber, run `ALTER SUBSCRIPTION sub_demo ADD PUBLICATION p_seq;` for the initial copy. After later registrations replay, run `ALTER SUBSCRIPTION sub_demo REFRESH PUBLICATION;` to discover new sequences. This can also copy new tables. Existing counters stay unchanged.
+2. For the initial copy on an existing `p_ddl` subscription, [drain the route](#replace-a-publication) and use `ALTER SUBSCRIPTION sub_demo ADD PUBLICATION p_seq WITH (ddlsync_cutoff = :'cutoff');` in psql with the confirmed cutoff. After later registrations replay, run `ALTER SUBSCRIPTION sub_demo REFRESH PUBLICATION;` to discover new sequences. This can also copy new tables. Existing counters stay unchanged.
 3. Stop writes, DDL and sequence use on the publisher. Drain sessions holding cached values. Verify the last published transaction arrived, then run `ALTER SUBSCRIPTION sub_demo REFRESH SEQUENCES;` on the subscriber to copy all known counters again.
 4. Compare `last_value` and `is_called` on both nodes for each sequence, e.g. `SELECT last_value, is_called FROM public.orders_id_seq;`. Check for conflicts with manually assigned IDs. Run `ALTER SUBSCRIPTION sub_demo DISABLE;` and wait until no worker for it has a non-null `pid` in `pg_stat_subscription`. Fence the old writer before redirecting writes.
 
@@ -292,22 +306,30 @@ A corrected default changes future inserts. Check for earlier backfill differenc
 
 A full `pg_dump` includes registered tables by qualified name and preserves registration timestamps. PostgreSQL resolves the names to the new local OIDs. The dump omits historical channel rows. Restoring creates a new origin ID. The extension accepts the two redundant declarations of the insert-only `p_ddl` channel emitted by `pg_dump`.
 
-For a planned cutover, pause DDL and writes on the old publisher and let the subscriber catch up. Keep the old writer fenced. Install the matching build and preload it on the destination server. Restore into an empty database with the required roles in place.
+For a planned cutover, pause DDL and writes on the old publisher, let the subscriber catch up and keep the old writer fenced. Install and preload the matching build on the destination and provision the required roles. Set `RESTORED` to a superuser connection to an **empty, isolated database** with no application clients, subscriptions or outgoing streams. Use a connection string without an `options` parameter so libpq reads `PGOPTIONS`. Leave extension creation to the dump.
+
+Logical slots do not move with a dump. Once registrations load, either [readiness setting](#publisher-promotion) can block later steps such as adding primary keys. On this isolated target only, override both settings for the `pg_restore` session. Keep the server and migration settings in place. Do not export these overrides or use them for live migrations.
 
 ```sh
-pg_dump -Fc -d "$PUBLISHER" -f publisher.dump
-pg_restore --exit-on-error -d "$RESTORED" publisher.dump
+pg_dump -Fc -d "$PUBLISHER" -f publisher.dump &&
+PGOPTIONS='-c pg_ddlsync.require_ready_ddl=off -c pg_ddlsync.required_ddl_slots=' \
+  pg_restore --single-transaction --exit-on-error -d "$RESTORED" publisher.dump
 ```
 
-Compare the following list on both publishers, then [check publication membership](#existing-databases) and [compare definitions](#compare-definitions) with the subscriber.
+Stop on any error. A restore error rolls back the transaction. Correct the cause and retry only on an empty target. If an earlier attempt ran without `--single-transaction`, it may have left registrations and rows without keys. Recreate the isolated target database before retrying in that case or if the outcome is uncertain.
+
+After success, use a fresh connection. Check that the two settings match the migration policy, compare registrations and timestamps with the old publisher and expect an empty channel.
 
 ```sql
+SHOW pg_ddlsync.require_ready_ddl;
+SHOW pg_ddlsync.required_ddl_slots;
 SELECT relid::text, registered_at FROM ddlsync.managed_tables ORDER BY 1;
+SELECT count(*) FROM ddlsync.ddl_channel;
 ```
 
-Logical slots do not move with a dump. Keep both sides quiescent. For **every** subscribed business table, compare the restored definition and all rows by key with the subscriber. Counts or samples alone cannot establish equivalence. If writes continued past the backup or the baseline is uncertain, stop and reconcile or rebuild from a consistent snapshot.
+Keep both sides quiescent. [Check publication membership](#existing-databases). For **every** subscribed business table, [compare definitions](#compare-definitions), including primary keys and indexes, and compare all rows by key with the subscriber. Counts or samples alone cannot establish equivalence. If writes continued past the backup or the baseline is uncertain, stop and reconcile or rebuild from a consistent snapshot.
 
-Once the snapshots match, [retire the old subscription](#retire-an-incoming-subscription). Disabling it alone still blocks a replacement. Create one subscription to the restored publisher with the recorded business publications and `p_ddl`, a new slot and `WITH (copy_data = false)` to avoid copying the verified rows twice. Check the [new mappings](#before-registration) and [verify delivery](#verify-the-recovered-link) before reopening traffic.
+Once the snapshots match, [retire the old subscription](#retire-an-incoming-subscription). Disabling it alone still blocks a replacement. Create one subscription to the restored publisher with the recorded business publications and `p_ddl`, a new slot and `WITH (copy_data = false)` to avoid copying the verified rows twice. Match `required_ddl_slots` to the new slot names where configured. Before reopening traffic, confirm every expected slot streams the channel and the intended tables, check the [new mappings](#before-registration) and [verify delivery](#verify-the-recovered-link).
 
 Older dumps that omitted registrations cannot recover them automatically. Compare against an independent inventory and register missing tables after verifying the data and subscription mappings.
 

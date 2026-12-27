@@ -18,7 +18,7 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
-use t::DDLSync qw(wait_channel wait_ready);
+use t::DDLSync qw(publication_cutoff wait_channel wait_ready);
 use Time::HiRes qw(time);
 
 my $last = time;
@@ -212,11 +212,11 @@ wait_ready($node_a, $node_d, 'sub_ad_users');
 phase('initial AD');
 
 # Attach p_ddl online to the already-running native subscription on node_d
-$node_d->safe_psql(
-	'postgres', q{
-ALTER SUBSCRIPTION sub_ad_users SET (streaming = off);
-ALTER SUBSCRIPTION sub_ad_users ADD PUBLICATION p_ddl;
-});
+$node_d->safe_psql('postgres', 'ALTER SUBSCRIPTION sub_ad_users SET (streaming = off)');
+my $cutoff = publication_cutoff($node_a, $node_d, 'sub_ad_users',
+	"INSERT INTO app.shared_dict VALUES ('step', '0')");
+$node_d->safe_psql('postgres',
+	"ALTER SUBSCRIPTION sub_ad_users ADD PUBLICATION p_ddl WITH (ddlsync_cutoff = '$cutoff')");
 phase('attach');
 wait_channel($node_a, $node_d, 'sub_ad_users');
 phase('catchup AD');

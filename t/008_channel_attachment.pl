@@ -77,14 +77,14 @@ INSERT INTO orders (id) VALUES ($id)");
 
 	# Retry with the default refresh. The second attachment also exercises a
 	# channel containing historical rows from the first registration.
-	$sub->safe_psql('postgres', $attach);
+	$sub->safe_psql('postgres', "$attach WITH (ddlsync_cutoff = '$cutoff')");
 	wait_channel($pub, $sub, 'sub_biz');
 	is($sub->safe_psql('postgres', $mapping),
 		"ddlsync.ddl_channel|r\norders|r", "$attach_case\@ready makes the channel READY");
 
 	# An empty registry cannot rule out a registration still in transit.
 	my ($rc, undef, $err) = $sub->psql('postgres', "\\set VERBOSITY verbose\n$detach");
-	ok($rc && $err =~ /55000:.*removing publications requires ddlsync_cutoff/,
+	ok($rc && $err =~ /55000:.*changing publications requires ddlsync_cutoff/,
 		"$empty\@missing cannot detach before the first registration without a cutoff") or diag($err);
 	BAIL_OUT("lost the channel before registration") unless $rc;
 

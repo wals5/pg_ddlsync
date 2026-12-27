@@ -107,20 +107,24 @@ CREATE TABLE stock(
     id int PRIMARY KEY, code text STORAGE EXTERNAL, note text COMPRESSION pglz,
     CONSTRAINT sku_code UNIQUE(code) WITH (fillfactor=80) USING INDEX TABLESPACE fast)
     USING heap WITH (fillfactor=70) TABLESPACE fast;
+CREATE INDEX stock_note ON stock(note DESC) INCLUDE (id) TABLESPACE fast;
 SELECT ddlsync.register_table('stock');
 INSERT INTO stock VALUES(1,'tea','in stock')});
-progress();
+progress('FORM-03.storage@progress independent payment after registration');
 my $physical = q{
 SELECT c.relname, c.reltablespace <> 0, c.reloptions, am.amname
 FROM pg_class c JOIN pg_am am ON am.oid=c.relam
-WHERE c.oid IN ('stock'::regclass, 'sku_code'::regclass, 'prices'::regclass)
+WHERE c.oid IN ('stock'::regclass, 'sku_code'::regclass, 'prices'::regclass, 'stock_note'::regclass)
 ORDER BY c.relname;
 SELECT attstorage, attcompression FROM pg_attribute
 WHERE attrelid='stock'::regclass AND attname IN ('code','note') ORDER BY attname};
 is(publish($physical), "prices|t|{fillfactor=75}|heap\nsku_code|t|{fillfactor=80}|btree\n"
-	. "stock|t|{fillfactor=70}|heap\ne|\nx|p", 'FORM-03.storage@physical-pub source settings retained');
-is(target($physical), "prices|f||heap\nsku_code|f||btree\nstock|f||heap\nx|\nx|",
+	. "stock|t|{fillfactor=70}|heap\nstock_note|t||btree\ne|\nx|p",
+	'FORM-03.storage@physical-pub source settings retained');
+is(target($physical), "prices|f||heap\nsku_code|f||btree\nstock|f||heap\nstock_note|f||btree\nx|\nx|",
 	'FORM-03.storage@physical-sub subscriber uses its own physical defaults');
+my $index = q{SELECT pg_get_indexdef('stock_note'::regclass)};
+is(target($index), publish($index), 'FORM-03.storage@index ordinary index keeps ordering and included column');
 both('SELECT * FROM stock', '1|tea|in stock', 'FORM-03.storage@rows', 'row copied');
 
 publish(q{

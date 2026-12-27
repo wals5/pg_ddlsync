@@ -194,16 +194,16 @@ With the default settings, at least one active `pgoutput` stream must subscribe 
 
 The publisher checks the active senders' `START_REPLICATION` commands before writing the registry or channel. Keep `track_activities` enabled and allow enough space in `track_activity_query_size` for the full command, including long publication lists. If any sender's publication list cannot be verified, registration fails with the slot name and a configuration hint. Recheck coverage when changing subscriptions after registration.
 
-Keep at least one publication covering each registered table on every intended subscriber. Renaming a publication also removes its old name. Add the replacement first and [drain the old route](./docs/operations.md#replace-a-publication) before removing it. A streaming sender can still have an apply backlog.
+Keep at least one publication covering each registered table on every intended subscriber. Renaming a publication also removes its old name. A streaming sender can still have an apply backlog.
 
-**Change for existing scripts.** On a subscription that already includes `p_ddl`, a `DROP PUBLICATION` or a `SET PUBLICATION` that removes names now requires `WITH (ddlsync_cutoff = '…')` on that statement. This applies even when the local registry is empty. Use a fresh publisher LSN after pausing writes. Keep the default refresh so PostgreSQL can verify the remaining mappings. Adding names alone needs no cutoff.
+**Change for scripts written for 2.0.0.** When attaching `p_ddl` or changing a subscription that already carries it, [drain the existing route](./docs/operations.md#replace-a-publication) before adding or removing publication names. Supply a fresh `WITH (ddlsync_cutoff = '…')` on each `ADD PUBLICATION`, `DROP PUBLICATION` or `SET PUBLICATION` that changes membership. Keep the default refresh. This includes additions such as a sequence publication and changes with an empty registry. Creating a subscription and reordering the same names need no cutoff.
 
 To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it before detaching. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
 
 ### Adding a subscriber to a registered table
 
 1. Pause DDL for the joining table. Pre-create matching tables on the new subscriber for every table already in the publication. Let PostgreSQL copy existing rows. `copy_data = false` skips the initial row copy for the entire subscription. PostgreSQL still looks up the target tables.
-2. Include `p_ddl` and the business publication in one subscription. Wait for streaming and for existing targets to reach `READY`. To let pg_ddlsync create a missing **empty** table, subscribe to `p_ddl` and an empty business publication first. Then add the empty table to that publication on the sender and keep it empty until registration arrives.
+2. Include `p_ddl` and the business publication in one subscription. If attaching the channel or extending an existing `p_ddl` subscription, [confirm the old route has drained](./docs/operations.md#replace-a-publication) before changing its publication list. Wait for streaming and for existing targets to reach `READY`. To let pg_ddlsync create a missing **empty** table, subscribe to `p_ddl` and an empty business publication first. Then add the empty table to that publication on the sender and keep it empty until registration arrives.
 3. On the original publisher run `SELECT ddlsync.refresh_table('app.orders');`. Verify the registration in `ddlsync.managed_tables` on the new node before resuming DDL. Repeating the call is safe. It sends metadata only. It cannot restore missing rows or repair earlier schema drift.
 
 ### Checking a cascade
@@ -237,7 +237,7 @@ For an added domain column, replay uses the publisher's default for historical r
 
 The default subscriber guard rejects a local `TRUNCATE` if any named table is registered. The whole statement fails before any table is emptied. Publisher-originated truncation still replicates, and local tables can be truncated independently. The superuser override `pg_ddlsync.allow_subscriber_ddl` also covers local truncation.
 
-After accidental data loss, check `confl_update_missing` in `pg_stat_subscription_stats` even if `apply_error_count` is zero. A later update can skip a missing row. Reconcile the affected rows before resuming writes.
+After accidental data loss, check both `confl_update_missing` and `confl_update_deleted` in the [status report](./tools/status.sql) or `pg_stat_subscription_stats`. PostgreSQL can skip an update and deliver later writes with zero apply errors. Compare and reconcile the affected rows before resuming writes.
 
 ### Common Topologies
 
@@ -245,11 +245,11 @@ After accidental data loss, check `confl_update_missing` in `pg_stat_subscriptio
 
 - **Multi-Hop Cascading (`A -> B -> C`)**: Create a downstream publication on transit node `B` (e.g. `CREATE PUBLICATION p_down FOR ALL TABLES;`) and subscribe `C` to `PUBLICATION p_ddl, p_down`. Node `B` forwards matching DDL events to `C` automatically.
 - **Attaching to a Running Native Subscription Online**:
-  [Check compatibility first](./docs/operations.md#check-an-existing-subscription). Each database supports one incoming `p_ddl` subscription, including disabled subscriptions. Two-phase replication must be off. For a compatible, enabled subscription, run these statements separately on the subscriber. Skip the first if streaming is already off.
+  [Check compatibility first](./docs/operations.md#check-an-existing-subscription). Each database supports one incoming `p_ddl` subscription, including disabled subscriptions. Two-phase replication must be off. On a compatible, enabled subscription, run `ALTER SUBSCRIPTION existing_sub SET (streaming = off);` first if needed. [Drain the original route](./docs/operations.md#replace-a-publication) using a business write. A native subscription cannot receive a refresh marker. Once the write arrives and the origin reaches the cutoff, run the attachment in psql using the confirmed `cutoff` variable.
 
   ```sql
-  ALTER SUBSCRIPTION existing_sub SET (streaming = off);
-  ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl;
+  ALTER SUBSCRIPTION existing_sub ADD PUBLICATION p_ddl
+      WITH (ddlsync_cutoff = :'cutoff');
   ```
   When first attaching `p_ddl` with `ADD PUBLICATION` or `SET PUBLICATION`, keep the default refresh. The extension rejects `refresh = false` because the subscriber needs a local channel mapping to apply DDL. Wait for replication to resume before registering tables. Refreshing an older, incomplete subscription cannot recover events it already skipped.
 - [Preview and clean up local channel history](./docs/operations.md#retain-channel-history) on publishers and transit nodes.
@@ -278,7 +278,9 @@ Range construction and containment can compare bounds. PostgreSQL also sorts the
 
 References of the same type support equality, inequality, `IN`, `= ANY` and `NULLIF(a, b) IS NOT NULL`. PostgreSQL may print `::oid` on both references in an equality test. Comparing against numeric IDs or storing the numeric result of `NULLIF(a, b)` is rejected. For a `CHECK` or index that compares against an array literal, the schema report may show `::oid[]` on one node and `::oid` on each element on another. PostgreSQL can print the same reference comparison both ways.
 
-Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. Moving a table or an index to another tablespace stays local. A single `ALTER TABLE` can mix local settings with synchronized changes. An unsupported or unknown subcommand rejects the entire statement.
+Registration copies logical definitions. Physical placement and tuning, including table and constraint-index fill factors, can differ on each node. A single `ALTER TABLE` can mix local settings with synchronized changes. An unsupported or unknown subcommand rejects the entire statement.
+
+Moving a table or index to another tablespace stays local. Registration, refresh and incremental index creation omit the publisher's tablespace. Each subscriber uses its own defaults for new indexes. On registered tables, `CREATE INDEX` rejects an explicit `TABLESPACE` clause. Use `default_tablespace` for local placement.
 
 Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
 
@@ -295,6 +297,8 @@ Stored generated columns cannot depend on `tableoid`. Logical apply can compute 
 To use a time-dependent default for future inserts only, add a nullable column first and then use `ALTER COLUMN ... SET DEFAULT now()`. On an empty table you can specify the default directly.
 
 The extension uses ISO dates, full floating-point precision and the C monetary format when it generates and replays DDL. This preserves constant defaults during table creation and backfill even if the migration session uses a different `DateStyle`, `lc_monetary` or a low `extra_float_digits` setting. If an earlier migration used those settings, compare rows that existed before the migration on both nodes. New inserts can match even when older values differ.
+
+During DDL generation and replay the extension also sets `array_nulls = on` so that `{NULL,"NULL"}` preserves both SQL NULL and the string `NULL`. It restores the prior setting before applying row changes. For native text replication of arrays with NULL elements, keep `array_nulls = on` on the subscriber. To check an earlier backfill, compare `SELECT id, tags[2] IS NULL, tags[2] = 'NULL' FROM orders ORDER BY id` on both nodes for the affected text array and pre-migration keys. Compare the column defaults as well. An upgrade does not repair existing values or defaults.
 
 | Category | Behavior | Covered Operations |
 | :--- | :--- | :--- |

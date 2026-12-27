@@ -3,7 +3,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe publication_cutoff);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $sub = node('sub');
@@ -22,6 +22,14 @@ WHERE s.subname = 'sub_demo' AND c.relkind = 'S'})
 	$pub->wait_for_catchup('sub_demo');
 }
 
+sub add_sequences
+{
+	my ($table, $count) = @_;
+	my $cutoff = publication_cutoff($pub, $sub, 'sub_demo',
+		"SELECT ddlsync.refresh_table('$table')");
+	sync_sequences("ADD PUBLICATION p_seq WITH (ddlsync_cutoff = '$cutoff')", $count);
+}
+
 $pub->safe_psql('postgres', q{
 CREATE TABLE orders (id serial PRIMARY KEY);
 SELECT ddlsync.register_table('orders');
@@ -31,7 +39,7 @@ CREATE PUBLICATION p_seq FOR ALL SEQUENCES;
 $pub->wait_for_catchup('sub_demo');
 my $serial = 'SELECT last_value, is_called FROM orders_id_seq';
 is($sub->safe_psql('postgres', $serial), '1|f', 'REC-07.serial@initial row replay leaves serial uncalled');
-sync_sequences('ADD PUBLICATION p_seq', 1);
+add_sequences('orders', 1);
 is($sub->safe_psql('postgres', $serial), '1|t', 'REC-07.serial@sync initial sync copies the called flag');
 
 $pub->safe_psql('postgres', q{
@@ -113,6 +121,54 @@ is($pub->safe_psql('postgres', $slot_state), 'f', 'REC-09.retired@inactive the o
 $pub->safe_psql('postgres', "SELECT pg_drop_replication_slot('$slot')");
 is($pub->safe_psql('postgres', $slot_state), '', 'REC-09.retired@cleanup the retired slot no longer retains WAL');
 $pub->stop;
+
+# Existing targets can have the same sequences and options but reversed
+# bindings. The converted column still owns its original serial sequence.
+$pub = node('source', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
+$sub = node('copy');
+for my $node ($pub, $sub)
+{
+	my ($first, $second) = $node == $pub ? qw(a_seq b_seq) : qw(b_seq a_seq);
+	$node->safe_psql('postgres', qq{
+CREATE TABLE a (id serial PRIMARY KEY);
+ALTER TABLE a ALTER id DROP DEFAULT;
+ALTER TABLE a ALTER id ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME $first);
+CREATE TABLE b (id int GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME $second) PRIMARY KEY)});
+}
+my $schema = '\i tools/schema.sql';
+my $named = "\\set table public.a\n$schema";
+isnt($sub->safe_psql('postgres', $named), $pub->safe_psql('postgres', $named),
+	'OPS-02.swapped@before named reports differ before registration');
+$pub->safe_psql('postgres', q{
+INSERT INTO a DEFAULT VALUES;
+INSERT INTO a DEFAULT VALUES;
+INSERT INTO b DEFAULT VALUES});
+subscribe($pub, $sub, 'sub_demo');
+$pub->safe_psql('postgres', q{
+SELECT ddlsync.register_table('a');
+SELECT ddlsync.register_table('b');
+CREATE PUBLICATION p_seq FOR ALL SEQUENCES});
+$pub->wait_for_catchup('sub_demo');
+add_sequences('a', 3);
+sync_sequences('REFRESH SEQUENCES', 3);
+my $values = q{
+SELECT id FROM a ORDER BY id;
+SELECT id FROM b ORDER BY id;
+SELECT last_value, is_called FROM a_seq;
+SELECT last_value, is_called FROM b_seq;
+SELECT last_value, is_called FROM a_id_seq};
+is($sub->safe_psql('postgres', $values), $pub->safe_psql('postgres', $values),
+	'OPS-02.swapped@copied rows and counters agree by name');
+my @bindings = grep { /"identity sequence"/ } split /\n/, $sub->safe_psql('postgres', $schema);
+is_deeply(\@bindings, [
+	'["public.a", "column id", "identity sequence", "public.b_seq"]',
+	'["public.b", "column id", "identity sequence", "public.a_seq"]'],
+	'OPS-02.swapped@bindings report shows both swapped identities and excludes the old serial');
+pause_subscription($sub);
+$pub->stop;
+(undef, undef, $err) = $sub->psql('postgres', 'INSERT INTO a DEFAULT VALUES');
+like($err, qr/duplicate key/, 'OPS-02.swapped@key ignoring the mismatch reuses key 2');
+$sub->stop;
 
 # Unplanned loss of a different publisher. An external ledger records a
 # committed order and subsequent reservations during a subscription outage.

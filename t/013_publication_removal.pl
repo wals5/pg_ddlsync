@@ -4,7 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe publication_cutoff);
 
 my $tables = q{
 CREATE TABLE orders (id int PRIMARY KEY);
@@ -41,11 +41,13 @@ WHERE application_name = 'sub_routes' AND backend_type = 'walsender'})
 	  or die "sender did not switch publications: $condition";
 }
 
-$sub->safe_psql('postgres', "$change ADD PUBLICATION p_reports");
+my $cutoff = publication_cutoff($pub, $sub, 'sub_routes',
+	"SELECT ddlsync.refresh_table('orders')");
+$sub->safe_psql('postgres', "$change ADD PUBLICATION p_reports WITH (ddlsync_cutoff = '$cutoff')");
 wait_for_publications("query LIKE '%p_reports%' AND query LIKE '%p_overlap%'");
 my $pubs = "SELECT subpublications FROM pg_subscription WHERE subname='sub_routes'";
 my $before = $sub->safe_psql('postgres', $pubs);
-like($before, qr/p_reports/, 'ROUTE-20.expand@add adding a publication needs no cutoff');
+like($before, qr/p_reports/, 'ROUTE-20.expand@add add a publication after a standalone refresh');
 
 # The sender is streaming, but apply is blocked before the change carried
 # only by p_overlap. A refresh would see reports in p_reports already.
@@ -56,7 +58,7 @@ $sub->poll_query_until('postgres', q{
 SELECT EXISTS (SELECT FROM pg_stat_subscription JOIN pg_stat_activity USING (pid)
  WHERE subname='sub_routes' AND wait_event_type='Lock')})
   or die 'apply did not reach the locked row';
-my $cutoff = $pub->safe_psql('postgres', q{
+$cutoff = $pub->safe_psql('postgres', q{
 BEGIN;
 SET LOCAL pg_ddlsync.require_ready_ddl = on;
 ALTER TABLE reports ALTER memo SET DEFAULT 'queued';
@@ -78,7 +80,7 @@ sub rejected
 for my $case (['drop', $drop], ['set', $set])
 {
 	my ($key, $sql) = @$case;
-	rejected($sql, qr/55000:.*removing publications requires ddlsync_cutoff/,
+	rejected($sql, qr/55000:.*changing publications requires ddlsync_cutoff/,
 		"ROUTE-20.$key\@missing");
 	rejected("$sql WITH ($option)", qr/55000:.*subscription has not reached ddlsync_cutoff/,
 		"ROUTE-20.$key\@behind");
@@ -167,10 +169,12 @@ SELECT * FROM reports ORDER BY id;
 SELECT * FROM archive ORDER BY id};
 is($sub->safe_psql('postgres', $baseline), $pub->safe_psql('postgres', $baseline),
 	'ROUTE-08.previously-populated@baseline verify matching columns and rows before skipping the initial copy');
-$sub->safe_psql('postgres', "$set WITH (copy_data = false)");
+$cutoff = publication_cutoff($pub, $sub, 'sub_routes',
+	"SELECT ddlsync.refresh_table('orders')");
+$sub->safe_psql('postgres', "$set WITH (copy_data = false, ddlsync_cutoff = '$cutoff')");
 wait_for_publications("query LIKE '%p_reports%'");
 like($sub->safe_psql('postgres', $pubs), qr/p_reports/,
-	'ROUTE-20.expand@set a SET that only adds a route needs no cutoff');
+	'ROUTE-20.expand@set SET expands a drained route without copying rows twice');
 $pub->safe_psql('postgres', q{
 SELECT ddlsync.register_table('reports');
 SELECT ddlsync.register_table('archive');

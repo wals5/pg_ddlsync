@@ -19,7 +19,8 @@ SELECT s.subname AS subscription,
             WHEN a.wait_event_type = 'Lock' THEN 'waiting for lock'
             ELSE 'running' END AS worker,
        s.subpublications AS requested, w.received_lsn, o.remote_lsn AS applied_lsn,
-       e.apply_error_count, e.sync_table_error_count, e.confl_update_missing
+       e.apply_error_count, e.sync_table_error_count,
+       e.confl_update_missing, e.confl_update_deleted
 FROM (VALUES (:ddlsync_subid::oid)) AS incoming(id)
 LEFT JOIN pg_subscription s ON s.oid = incoming.id
 LEFT JOIN pg_stat_subscription w ON w.subid = s.oid AND w.worker_type = 'apply'
