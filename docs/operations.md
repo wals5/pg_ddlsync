@@ -165,11 +165,18 @@ For a compatible running subscription without a channel, [attach `p_ddl`](../REA
 A subscription that restarts with a shorter publication list can skip older transactions that still depended on the removed name. The route checks and `streaming` status alone cannot detect that backlog. Follow these steps on each affected link with the original slot and replication origin intact.
 
 1. Keep the old publication. Add the replacement alongside it, wait for the sender to use both names and check that the affected mappings are READY. Pause writes, migrations and other route changes for these tables. Wait for in-flight transactions to finish, including prepared transactions. On a relay, also drain the upstream link.
-2. On the direct publisher, record the cutoff, then commit a marker on the existing subscription. In psql with autocommit, use a registered table that the subscriber receives.
+2. Record the cutoff on the **direct publisher**. Then commit a marker on the **original writer** through the existing route. In A → B → C, take B's cutoff for C and issue the marker on A. A relay cannot call `refresh_table`. Use psql with autocommit.
 
 ```sql
+-- Direct publisher
 SELECT pg_current_wal_insert_lsn() AS cutoff \gset
 \echo :cutoff
+```
+
+Use a table already registered and received on every hop. A matching refresh advances the subscription origin at commit without changing the registration timestamp. On version 2.0.0 a terminal refresh can leave the origin unchanged. For that version or if no registered table is available, commit a distinct business write that the subscriber receives and verify its arrival.
+
+```sql
+-- Original writer
 SELECT ddlsync.refresh_table('app.orders');
 ```
 
@@ -189,7 +196,7 @@ ALTER SUBSCRIPTION sub_demo DROP PUBLICATION p_old
 
 4. Check the remaining mappings and wait for the sender to use the new list. Verify the expected rows and definitions on each subscriber before retiring the old publication on the publisher and resuming writes.
 
-The option is consumed once by pg_ddlsync. It is required for both DROP and SET when removing names from a subscription carrying `p_ddl`. A missing or unreached cutoff raises `55000`. An empty registry is insufficient because a registration may still be queued. If no registered table remains, use a replicated business write as the marker and verify its arrival. To detach `p_ddl`, first unregister all managed tables and verify replay.
+The option is consumed once by pg_ddlsync. It is required for both DROP and SET when removing names from a subscription carrying `p_ddl`. A missing or unreached cutoff raises `55000`. An empty registry is insufficient because a registration may still be queued. To detach `p_ddl`, first unregister all managed tables and verify replay.
 
 The subscriber can check only the supplied LSN against its own origin. It cannot tell whether the cutoff is stale, belongs to another publisher or excludes a later write. If writes resume, start again with a fresh cutoff. If the link has been recreated or changes were already skipped, [compare definitions](#compare-definitions) and reconcile the rows before switching.
 

@@ -2866,6 +2866,13 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			CommandCounterIncrement();
 		}
 		registry_add_relid(relid);
+
+		/*
+		 * A refresh on a terminal subscriber can be a no-op. Give it a
+		 * commit record so core advances the origin at commit, even when
+		 * ON CONFLICT did nothing and there is no event to forward.
+		 */
+		(void) GetCurrentTransactionId();
 	}
 	else if (event->op == DDL_UNREGISTER_TABLE)
 	{

@@ -119,9 +119,24 @@ $b->safe_psql('postgres', 'CREATE PUBLICATION p_late');
 my $late = node('late');
 subscribe($b, $late, 'be', 'p_ddl, p_late', 'WITH (copy_data = false)');
 $b->safe_psql('postgres', 'ALTER PUBLICATION p_late ADD TABLE empty_orders');
+# Only A can refresh. A standalone refresh must commit progress even when
+# the terminal already has the registration and no row or DDL follows it.
+my $origin = q{SELECT pg_replication_origin_progress('pg_' || oid, true)
+FROM pg_subscription};
+for my $pass (1, 2)
+{
+	my $direct = $a->lsn('insert');
+	my $relay = $b->lsn('insert');
+	$a->safe_psql('postgres', "SELECT ddlsync.refresh_table('empty_orders')");
+	my $end = $a->lsn('insert');
+	$a->wait_for_catchup($_, 'replay', $end) for qw(ad ab);
+	$b->wait_for_catchup('bc', 'replay', $b->lsn('insert'));
+	is($d->safe_psql('postgres', "SELECT ($origin WHERE subname = 'ad') > '$direct'"), 't',
+		"ROUTE-21.direct\@refresh-$pass terminal passes the source cutoff");
+	is($c->safe_psql('postgres', "SELECT ($origin WHERE subname = 'bc') > '$relay'"), 't',
+		"ROUTE-21.cascade\@refresh-$pass terminal passes the relay cutoff");
+}
 $a->safe_psql('postgres', q{
-SELECT ddlsync.refresh_table('empty_orders');
-SELECT ddlsync.refresh_table('empty_orders');
 CREATE INDEX later ON empty_orders (qty);
 INSERT INTO empty_orders (id) VALUES (1);
 });
