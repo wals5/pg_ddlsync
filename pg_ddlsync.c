@@ -181,6 +181,12 @@ typedef struct PublicationRoute
 	List	   *names;
 } PublicationRoute;
 
+typedef struct RebuildInfo
+{
+	List	   *checks;
+	List	   *indexes;
+} RebuildInfo;
+
 typedef struct AlterTablePreInfo
 {
 	TupleDesc	desc;
@@ -189,6 +195,7 @@ typedef struct AlterTablePreInfo
 	List	   *connames;
 	List	   *unvalidated;
 	List	   *implicit_drops;
+	RebuildInfo *rebuild;
 } AlterTablePreInfo;
 
 /*
@@ -2293,26 +2300,70 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 }
 
 /*
- * ALTER TYPE and SET EXPRESSION rebuild dependent indexes and constraints.
- * A different overload can introduce a domain absent from the old tree.
+ * ALTER TYPE and SET EXPRESSION replace dependent CHECKs and indexes.
+ * Compare OIDs under AccessExclusiveLock so we also catch whole-row
+ * references with no pg_depend entry for the changed column.
  */
-static List *
-queue_rebuilt_types(List *types, Oid relid, AttrNumber attnum)
+static RebuildInfo *
+capture_rebuild(Oid relid, List *cmds)
 {
-	SysScanDesc scan = begin_column_dependencies(relid, attnum);
+	foreach_node(AlterTableCmd, cmd, cmds)
+	{
+		if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
+		{
+			Relation	rel = table_open(relid, NoLock);
+			RebuildInfo *before = palloc0(sizeof(RebuildInfo));
+			SysScanDesc scan = begin_constraint_scan(relid);
+			HeapTuple	tup;
+
+			while (HeapTupleIsValid(tup = systable_getnext(scan)))
+			{
+				Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
+
+				if (con->contype == CONSTRAINT_CHECK)
+					before->checks = lappend_oid(before->checks, con->oid);
+			}
+			end_catalog_scan(scan);
+			before->indexes = RelationGetIndexList(rel);
+			table_close(rel, NoLock);
+			return before;
+		}
+	}
+	return NULL;
+}
+
+/* Replay must also follow domain dependencies even without an enum event. */
+static void
+check_rebuilt_expressions(Oid relid, RebuildInfo *before, bool replay)
+{
+	Relation	rel = table_open(relid, NoLock);
+	SysScanDesc scan = begin_constraint_scan(relid);
 	HeapTuple	tup;
+	List	   *types = NIL;
+	List	   *indexes;
 
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
-		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
-		if (dep->classid == AttrDefaultRelationId ||
-			dep->classid == ConstraintRelationId ||
-			(dep->classid == RelationRelationId && get_rel_relkind(dep->objid) == RELKIND_INDEX))
-			types = queue_expression_types(types, dep->classid, dep->objid);
+		if (con->contype != CONSTRAINT_CHECK || list_member_oid(before->checks, con->oid))
+			continue;
+		check_constraint_expression(tup);
+		if (replay)
+			types = queue_expression_types(types, ConstraintRelationId, con->oid);
 	}
 	end_catalog_scan(scan);
-	return types;
+
+	indexes = list_difference_oid(RelationGetIndexList(rel), before->indexes);
+	foreach_oid(idxoid, indexes)
+	{
+		if (check_published_index(idxoid, get_namespace_name(RelationGetNamespace(rel)),
+								  RelationGetRelationName(rel)) && replay)
+			types = queue_expression_types(types, RelationRelationId, idxoid);
+	}
+	table_close(rel, NoLock);
+	if (types)
+		list_free(expand_type_dependencies(types, 0, NULL));
 }
 
 /*
@@ -2357,9 +2408,8 @@ check_replay_expressions(Oid relid, Node *stmt)
 					types = queue_expression_types(types, ConstraintRelationId,
 												   get_relation_constraint_oid(relid, name, false));
 			}
-			else if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
-				types = queue_rebuilt_types(types, relid, get_attnum(relid, name));
-			else if (cmd->subtype == AT_AddColumn ||
+			else if (cmd->subtype == AT_AddColumn || cmd->subtype == AT_SetExpression ||
+					 cmd->subtype == AT_AlterColumnType ||
 					 (cmd->subtype == AT_ColumnDefault && cmd->def))
 			{
 				Oid			def;
@@ -2587,6 +2637,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 	{
 		List	   *stmts = raw_parser(event->sql, RAW_PARSE_DEFAULT);
 		RawStmt    *raw;
+		RebuildInfo *before = NULL;
 		Oid			relid;
 
 		if (list_length(stmts) != 1)
@@ -2598,8 +2649,15 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
-			prepare_replay_alter(relid, castNode(AlterTableStmt, raw->stmt));
+		{
+			AlterTableStmt *alter = castNode(AlterTableStmt, raw->stmt);
+
+			prepare_replay_alter(relid, alter);
+			before = capture_rebuild(relid, alter->cmds);
+		}
 		run_replay_ddl(raw, event->sql);
+		if (before)
+			check_rebuilt_expressions(relid, before, true);
 		check_replay_expressions(relid, raw->stmt);
 
 		if (event->op == DDL_DROP_TABLE)
@@ -3881,6 +3939,7 @@ capture_alter_pre_info(Oid relid, List *cmds)
 			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
 	}
 	capture_constraints(relid, cmds, info);
+	info->rebuild = capture_rebuild(relid, cmds);
 	table_close(rel, AccessShareLock);
 	return info;
 }
@@ -4035,6 +4094,9 @@ finish_alter_table(DDLCommand *command)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("zero-column tables are not supported by pg_ddlsync")));
+
+	if (pre->rebuild)
+		check_rebuilt_expressions(relid, pre->rebuild, false);
 
 	renamed_indexes = collect_index_attachments(rel, alter->cmds, &attached_cons, &remaining);
 
