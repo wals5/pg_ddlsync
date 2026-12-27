@@ -18,6 +18,16 @@ use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More;
+use Time::HiRes qw(time);
+
+my $last = time;
+sub phase
+{
+	my ($stage) = @_;
+	my $now = time;
+	diag(sprintf("four nodes %s %.3fs", $stage, $now - $last));
+	$last = $now;
+}
 
 sub init_ddlsync_node
 {
@@ -38,6 +48,7 @@ my $node_a = init_ddlsync_node('node_a');
 my $node_b = init_ddlsync_node('node_b');
 my $node_c = init_ddlsync_node('node_c');
 my $node_d = init_ddlsync_node('node_d');
+phase('startup');
 
 my $connstr_a = $node_a->connstr . ' dbname=postgres';
 my $connstr_b = $node_b->connstr . ' dbname=postgres';
@@ -139,6 +150,7 @@ $node_b->safe_psql(
 	'postgres', q{
 CREATE PUBLICATION p_down FOR ALL TABLES;
 });
+phase('initial data');
 
 # Omit WITH (streaming = off): pg_ddlsync automatically defaults streaming = off!
 $node_b->safe_psql(
@@ -159,8 +171,12 @@ CREATE SUBSCRIPTION sub_bc
 # WAL position can still precede a commit already acknowledged to node_a.
 sub wait_for_cascade
 {
+	my $line = (caller)[2];
+	phase("before cascade at $line");
 	$node_a->wait_for_catchup('sub_ab');
+	phase("AB at $line");
 	$node_b->wait_for_catchup('sub_bc', 'replay', $node_b->lsn('insert'));
+	phase("BC at $line");
 }
 
 # node_d starts as a pre-existing native subscription WITHOUT p_ddl (brownfield pipeline!),
@@ -171,10 +187,14 @@ CREATE SUBSCRIPTION sub_ad_users
     CONNECTION '$connstr_a'
     PUBLICATION p_users;
 });
+phase('subscriptions');
 
 $node_b->wait_for_subscription_sync($node_a, 'sub_ab');
+phase('initial AB');
 $node_c->wait_for_subscription_sync($node_b, 'sub_bc');
+phase('initial BC');
 $node_d->wait_for_subscription_sync($node_a, 'sub_ad_users');
+phase('initial AD');
 
 # Attach p_ddl online to the already-running native subscription on node_d
 $node_d->safe_psql(
@@ -182,7 +202,9 @@ $node_d->safe_psql(
 ALTER SUBSCRIPTION sub_ad_users SET (streaming = off);
 ALTER SUBSCRIPTION sub_ad_users ADD PUBLICATION p_ddl;
 });
+phase('attach');
 $node_a->wait_for_catchup('sub_ad_users');
+phase('catchup AD');
 
 is( $node_d->safe_psql(
 		'postgres',
@@ -246,6 +268,7 @@ INSERT INTO app.shared_dict VALUES ('currency', 'USD');
 
 wait_for_cascade();
 $node_a->wait_for_catchup('sub_ad_users');
+phase('catchup AD');
 
 is($node_c->safe_psql('postgres', "SELECT count(*) FROM ddlsync.managed_tables"),
 	'6',
@@ -271,6 +294,7 @@ INSERT INTO usr.accounts (username, tier, region) VALUES ('carol', 'vip', 'apac'
 });
 wait_for_cascade();
 $node_a->wait_for_catchup('sub_ad_users');
+phase('catchup AD');
 
 is( $node_d->safe_psql(
 		'postgres',
@@ -728,6 +752,7 @@ $node_b->safe_psql('postgres',
 $node_b->safe_psql('postgres',
 	"INSERT INTO app.dyn_tbl (id, v, extra, from_b) VALUES (2, 'b_write', 1, 'ok')");
 $node_b->wait_for_catchup('sub_bc');
+phase('handoff');
 
 is( $node_c->safe_psql('postgres',
 		"SELECT id, v, from_b FROM app.dyn_tbl ORDER BY id"),
@@ -739,5 +764,6 @@ $node_d->stop;
 $node_c->stop;
 $node_b->stop;
 $node_a->stop;
+phase('shutdown');
 
 done_testing();
