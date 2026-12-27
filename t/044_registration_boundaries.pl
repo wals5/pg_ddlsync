@@ -65,6 +65,8 @@ INSERT INTO typed_key VALUES (2,'second',ROW(7,'ok'))});
 $pub->wait_for_catchup('bounds');
 is(target('SELECT (detail).tag FROM typed_key WHERE id=2'), 'ok',
 	'BOUND-01.column@write composite columns remain supported');
+is(target('SELECT pg_typeof(detail), detail IS NULL FROM typed_key WHERE id=1'),
+	'payload|t', 'BOUND-01.column@existing old row has a NULL of the declared composite type');
 
 # A registered table must remain standalone even when the named target
 # is an unregistered partition root or an ordinary inheritance child.
@@ -116,6 +118,10 @@ rejected('BOUND-02.finalize', 'ALTER TABLE regions DETACH PARTITION pending FINA
 publish('ALTER TABLE regions DETACH PARTITION pending CONCURRENTLY');
 is(publish(q{SELECT relispartition FROM pg_class WHERE oid='pending'::regclass}),
 	'f', 'BOUND-02.concurrent@detach native concurrent detach completes');
+my $index_link = q{
+SELECT relispartition, EXISTS (SELECT FROM pg_inherits WHERE inhrelid=c.oid)
+FROM pg_class c WHERE oid='pending_idx'::regclass};
+is(publish($index_link), 'f|f', 'BOUND-02.concurrent@index the child index also detaches');
 
 # relhassubclass can remain true after the last child leaves.
 publish(q{
@@ -134,6 +140,8 @@ ALTER TABLE child_two ADD COLUMN qty int;
 INSERT INTO former VALUES (1)});
 $pub->wait_for_catchup('bounds');
 is(target('TABLE former'), '1|3', 'BOUND-05.detached@write former parent registers immediately');
+is(target(q{SELECT count(*) FROM ddlsync.managed_tables WHERE relid='former'::regclass}), '1',
+	'BOUND-05.detached@registry former parent is managed on the subscriber');
 rejected('BOUND-05.relink', 'ALTER TABLE child_two INHERIT former',
 	qr/unsupported DDL.*former/);
 
@@ -155,6 +163,7 @@ publish('ALTER TABLE regions DETACH PARTITION pending FINALIZE');
 is(publish(q{SELECT relispartition, EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid=c.oid)
 FROM pg_class c WHERE oid='pending'::regclass}), 'f|f',
 	'BOUND-02.resume@detached finalization removes the remaining partition link');
+is(publish($index_link), 'f|f', 'BOUND-02.resume@index finalization releases the index as well');
 
 publish(q{
 ALTER TABLE items ADD COLUMN qty int DEFAULT 3;
@@ -225,6 +234,9 @@ rejected('BOUND-04.owner', 'DROP OWNED BY type_owner CASCADE', qr/unsupported DD
 my ($rc, undef, $err) = $sub->psql('postgres', 'DROP FUNCTION price() CASCADE');
 isnt($rc, 0, 'subscriber cannot drop a replicated default');
 like($err, qr/cannot locally modify.*sales/, 'BOUND-04.subscriber@error guarded on the target');
+is(target(q{SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+WHERE adrelid='sales'::regclass AND adnum=2}), 'price()',
+	'BOUND-04.subscriber@default the original default still calls the function');
 
 # Catch an error and perform another DROP in the same backend.
 publish(q{
@@ -270,6 +282,9 @@ rejected('BOUND-06.key', 'ALTER TABLE donor DROP CONSTRAINT donor_key CASCADE',
 ($rc, undef, $err) = $sub->psql('postgres', 'ALTER TABLE donor DROP COLUMN id CASCADE');
 isnt($rc, 0, 'subscriber cannot indirectly drop a managed default');
 like($err, qr/cannot locally modify.*receipts/, 'BOUND-06.target@error identifies the affected table');
+is(target(q{SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef
+WHERE adrelid='receipts'::regclass AND adnum=1}), q{nextval('donor_id_seq'::regclass)},
+	'BOUND-06.target@default the default still names the donor sequence');
 publish(q{
 CREATE TABLE scratch(id serial);
 CREATE TABLE scratch_ref(id int DEFAULT nextval('scratch_id_seq'));
@@ -327,9 +342,21 @@ SELECT ddlsync.register_table('parcels')});
 $pub->wait_for_catchup('bounds');
 is(target('TABLE labels ORDER BY id'), "1||t\n2||t",
 	'IDX-05.populated@rows registration and refresh retain existing dependencies');
+is(target(q{
+SELECT count(*) FROM pg_attrdef a JOIN pg_depend d
+  ON d.classid='pg_attrdef'::regclass AND d.objid=a.oid
+WHERE a.adrelid='labels'::regclass AND d.refclassid='pg_class'::regclass
+  AND d.refobjid='labels_src'::regclass}), '1',
+	'IDX-05.populated@dependency the generated column still depends on its local index');
 is(target(q{SELECT obj_description(oid, 'pg_constraint') FROM pg_constraint
 WHERE conrelid='parcels'::regclass AND conname='a_check'}), 'kept',
 	'IDX-05.check@comment creates the index before its dependent CHECK and comment');
+is(target(q{
+SELECT count(*) FROM pg_constraint c JOIN pg_depend d
+  ON d.classid='pg_constraint'::regclass AND d.objid=c.oid
+WHERE c.conrelid='parcels'::regclass AND c.conname='a_check'
+  AND d.refclassid='pg_class'::regclass AND d.refobjid='original_key'::regclass}), '1',
+	'IDX-05.check@dependency the CHECK references the newly created index');
 
 # The domain default is injected into ADD COLUMN only if no override is present.
 my $domain = q{CREATE DOMAIN key_ref AS regclass DEFAULT 'original_key'::regclass};

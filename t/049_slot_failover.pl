@@ -33,7 +33,8 @@ $standby->append_conf('postgresql.conf', 'sync_replication_slots = on');
 $standby->reload;
 my $slot = q{SELECT confirmed_flush_lsn FROM pg_replication_slots
 WHERE slot_name = 'sales' AND failover AND synced AND NOT temporary AND invalidation_reason IS NULL};
-$standby->poll_query_until('postgres', "SELECT EXISTS ($slot)")
+ok($standby->poll_query_until('postgres', "SELECT EXISTS ($slot)"),
+	'REC-15.unsynced@synced enabling slot sync creates a persistent failover slot')
   or die 'failover slot never became persistent';
 
 publish(q{
@@ -72,6 +73,7 @@ INSERT INTO payments VALUES (2)});
 my $target = publish($flush);
 like(preflight($target, $position, $identity), qr/^replay behind\|/,
 	'REC-15.lag@preflight the slot is current but the migration has not replayed');
+is(replica($slot), $position, 'REC-15.lag@slot the synchronized slot retains its acknowledged position');
 replica('SELECT pg_wal_replay_resume()');
 $pub->wait_for_replay_catchup($standby);
 like(preflight($target, $position, $identity), qr/^positions match\|/,

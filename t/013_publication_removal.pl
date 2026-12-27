@@ -128,6 +128,10 @@ is($sub->safe_psql('postgres', 'SELECT * FROM reports ORDER BY id'),
 	'ROUTE-08.previously-populated@rows no duplicate copy and migration applies to old and new rows');
 is($sub->safe_psql('postgres', 'SELECT * FROM archive'), '1|first',
 	'ROUTE-08.previously-empty@rows subsequent DDL and the first insert both arrive');
+is($sub->safe_psql('postgres', q{
+SELECT srsubstate FROM pg_subscription_rel JOIN ddlsync.managed_tables ON relid = srrelid
+WHERE srrelid = 'archive'::regclass}), 'r',
+	'ROUTE-08.previously-empty@registry the reattached archive has one READY registration');
 
 $sub->stop;
 $pub->stop;

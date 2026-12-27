@@ -2,6 +2,22 @@
 
 Run the following commands from a PostgreSQL 19 source tree built with TAP support, with the extension in `contrib/pg_ddlsync`. Each test builds its own local databases. Keep the standard [test matrix](../TEST_MATRIX.md) run separate, because a focused `make check` replaces the TAP logs.
 
+## Timing the suite
+
+Use `PROVE_FLAGS` to time each TAP file and choose the number of concurrent files. The make job count alone does not parallelize TAP. CI uses three workers and also sets up the previous installation for the upgrade test.
+
+```sh
+PG_DDLSYNC_LOAD=1 make -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 3"
+(cd contrib/pg_ddlsync && PG_DDLSYNC_LOAD=1 perl tools/check_matrix.pl)
+```
+
+Omit `PG_DDLSYNC_LOAD` from both commands for routine P0/P1 checks. Use the elapsed time in the TAP summary for the suite. Per-file times overlap during a parallel run. To compare individual files on a quiet machine, repeat the same selection with one worker.
+
+```sh
+make -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 1" \
+  PROVE_TESTS="t/036_schema_matrix.pl t/038_data_types.pl"
+```
+
 ## Reproducible migration sequences
 
 `t/078_migration_sequences.pl` runs 16 steps each for seeds 19 and 97. Each step uses the columns of a native PostgreSQL temporary table to choose legal DDL, including reuse of dropped column names. The test runs the same transaction on the publisher. After a marker reaches the subscriber it compares both schemas and all rows with the temporary table, including after rollback and rollback to a savepoint.

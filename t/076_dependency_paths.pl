@@ -61,7 +61,11 @@ target("DROP DOMAIN amount; DROP TYPE step; $labels; $domain");
 resume();
 source('INSERT INTO items VALUES (1,42)');
 $a->wait_for_catchup('sales');
-is(target('TABLE items'), '1|42', 'DEP-05.write@rows the repaired domain accepts the next write');
+my ($row, $domain_state) = split /\n/, target(q{
+TABLE items;
+SELECT pg_typeof(qty), 'draft'::step < 'done'::step FROM items});
+is($row, '1|42', 'DEP-05.write@rows the repaired domain accepts the next write');
+is($domain_state, 'amount|t', 'DEP-05.write@domain the column keeps its domain and the repaired label order');
 
 my $extend = q{ALTER TYPE step ADD VALUE 'review' BEFORE 'done'};
 source($extend);
@@ -99,9 +103,11 @@ target("CREATE TYPE priority AS ENUM ('high','low'); $nested");
 $a->wait_for_catchup('sales');
 blocked('nested', 'ALTER TABLE packages ADD COLUMN contents bundle[]');
 is(target('TABLE packages'), '1', 'DEP-05.nested@rollback the earlier layout and row survive');
-is(source(q{SELECT count(*), sum(regexp_count(ddl_sql, 'priority'))
-FROM ddlsync.ddl_channel WHERE table_name='packages' AND op_type='check_enums'}),
-	'1|1', 'DEP-05.once@events shared paths emit one enum entry in one check');
+my ($checks, $entries, $signature) = split /\|/, source(q{
+SELECT count(*), sum(regexp_count(ddl_sql, 'priority')), min(ddl_sql)
+FROM ddlsync.ddl_channel WHERE table_name='packages' AND op_type='check_enums'});
+is_deeply([$checks, $entries], [1, 1], 'DEP-05.once@events shared paths emit one enum entry in one check');
+like($signature, qr/priority.*low.*high/, 'DEP-05.once@labels the check carries both labels in publisher order');
 target("DROP TYPE bundle; DROP DOMAIN score; DROP DOMAIN points; DROP FUNCTION rank_of(int);
     DROP TYPE priority; $priority; $nested");
 resume();

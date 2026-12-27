@@ -28,12 +28,13 @@ CREATE TABLE payments (id int PRIMARY KEY);
 GRANT INSERT ON payments TO merchant;
 SELECT ddlsync.register_table('payments');
 SET ROLE merchant});
+$pub->wait_for_catchup('types');
 
 sub progress
 {
 	++$marker;
 	$a->query_safe("INSERT INTO payments VALUES ($marker)");
-	check_payment($sub, 'types', $marker);
+	check_payment($b, 'types', $marker);
 }
 
 sub rejected
@@ -97,6 +98,7 @@ sub exercise
 SELECT format_type(atttypid, atttypmod), attndims, attcollation::regcollation, pg_get_expr(adbin, adrelid)
 FROM pg_attribute JOIN pg_attrdef ON adrelid = attrelid AND adnum = attnum
 WHERE attrelid = '$table'::regclass AND attname = 'v'};
+	my $decl;
 	if ($add)
 	{
 		is($b->query_safe("SELECT id FROM $table"), '1', 'row predates the column');
@@ -121,19 +123,21 @@ WHERE attrelid = '$table'::regclass AND attname = 'v'};
 			$a->query_safe('ROLLBACK');
 		}
 		progress();
-		is($a->query_safe($definition), $before, "$case\@undo-pub original declaration");
+		$decl = $a->query_safe($definition);
+		is($decl, $before, "$case\@undo-pub original declaration");
 		is($b->query_safe($definition), $before, "$case\@undo-sub original declaration");
 		if (!$cast{state})
 		{
 			check_values("$case\@restored", $table, $type, @old);
 			$a->query_safe($alter);
 			progress();
-			is($a->query_safe($definition), $changed, "$case\@commit new declaration");
+			$decl = $a->query_safe($definition);
+			is($decl, $changed, "$case\@commit new declaration");
 			$type = $cast{target};
 			$old[0] = $first = $cast{converted};
 		}
 	}
-	my $decl = $a->query_safe($definition);
+	$decl //= $a->query_safe($definition);
 	isnt($decl, '', 'column has a default');
 	is($b->query_safe($definition), $decl, "$case\@definition type, modifiers, collation and default match");
 	check_values("$case\@history", $table, $type, @old);

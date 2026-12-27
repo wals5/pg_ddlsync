@@ -61,6 +61,8 @@ $qty
 ROLLBACK TO trial;
 INSERT INTO orders VALUES(3);
 PREPARE TRANSACTION 'after_rollback'});
+is($pub->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2",
+	'ROUTE-15.dml@pending only the first prepared insert is visible before the second commit');
 $pub->safe_psql('postgres', q{COMMIT PREPARED 'after_rollback'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3",
@@ -79,6 +81,9 @@ $pub->safe_psql('postgres', q{COMMIT PREPARED 'noop'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1\n2\n3\n4",
 	'ROUTE-15.noop@rows skipped ALTER and index creation leave preparable DML');
+is($pub->safe_psql('postgres', q{
+SELECT count(*) FROM ddlsync.ddl_channel WHERE table_name = 'orders' AND op_type = 'ddl'}),
+	'0', 'ROUTE-15.noop@events skipped actions emit no migration events');
 
 # Each removal sees a second route until the other node commits its change.
 $pub->safe_psql('postgres', 'CREATE PUBLICATION p_extra FOR TABLE orders');
@@ -121,6 +126,9 @@ $pub->safe_psql('postgres', q{
 BEGIN;
 ALTER TABLE items ADD COLUMN original int;
 PREPARE TRANSACTION 'unguarded'});
+is($pub->safe_psql('postgres', q{
+SELECT count(*) FROM pg_prepared_xacts WHERE gid = 'unguarded' AND database = current_database()}),
+	'1', 'ROUTE-15.unguarded@prepared the migration remains prepared after its session exits');
 $pub->safe_psql('postgres', q{COMMIT PREPARED 'unguarded'});
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', q{
@@ -181,10 +189,13 @@ for my $case (['mixed', $mixed], ['outer', $outer])
 }
 $scoped->query_safe('COMMIT');
 $scoped->quit;
+$pub->safe_psql('postgres', 'INSERT INTO items (id, original, cost) VALUES (1, 9, 12)');
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', q{
 SELECT attname FROM pg_attribute WHERE attrelid='items'::regclass AND attnum>0 ORDER BY attnum}),
 	"id\noriginal\ncost", 'ROUTE-15.scoped@rows rollback and skipped index leave no broader requirement');
+is($shop->safe_psql('postgres', 'TABLE items'), '1|9|12',
+	'ROUTE-15.scoped@write a fresh write uses both committed columns while payments is offline');
 
 # The current set of slots is now ready, but a matching stream seen by
 # the original ALTER disappeared entirely.

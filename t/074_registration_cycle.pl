@@ -68,6 +68,7 @@ INSERT INTO payments VALUES (2)});
 reject_paused('register');
 is(publish($stamp), '', 'REG-01.paused-register@registry orders remain unregistered on publisher');
 is(target($state), "r|t\n1\n1", 'REG-01.pause@rows subscriber still has the original table and registration');
+is(target($stamp), $initial, 'REG-01.pause@timestamp the queued change leaves the original timestamp intact');
 
 resume(2, 'unregister');
 my $detached = "r|f\n1|5\n2|7\n1\n2";
@@ -89,12 +90,15 @@ COMMIT;
 INSERT INTO payments VALUES (3)});
 $sub->wait_for_log(qr/type "public\.units" does not exist/, $offset);
 wait_paused();
+my $committed = "1|5|0\n2|8|0\n3|9|1\n1\n2\n3";
+is(publish('TABLE orders ORDER BY id; TABLE payments ORDER BY id'), $committed,
+	'REG-01.rollback@publisher the migration, increment and later payment committed on the publisher');
 is(target($state), $detached,
 	'REG-01.rollback@rows failed ALTER leaves no registration, partial update or later payment');
 
 target($type);
 resume(3, 'retry');
-is(target($state), "r|t\n1|5|0\n2|8|0\n3|9|1\n1\n2\n3",
+is(target($state), "r|t\n$committed",
 	'REG-01.retry@rows registration and migration commit once without copying old rows');
 my $renewed = target($stamp);
 isnt($renewed, $initial, 'REG-01.retry@timestamp re-registration gets a new timestamp');

@@ -150,7 +150,7 @@ SELECT to_regclass('app.old_index'), array_agg(qty ORDER BY id) FROM app.sales})
 my $switch = q{
 ALTER PUBLICATION p_schema ADD TABLES IN SCHEMA app;
 ALTER PUBLICATION p_all SET ALL TABLES EXCEPT (TABLE app.sales)};
-$pub->safe_psql('postgres', qq{
+is($pub->safe_psql('postgres', qq{
 BEGIN;
 SAVEPOINT trial;
 SAVEPOINT inner_change;
@@ -160,11 +160,13 @@ RELEASE inner_change;
 ROLLBACK TO trial;
 ALTER TABLE app.sales ADD COLUMN original int DEFAULT 5;
 COMMIT;
+SELECT pubname FROM pg_publication_tables
+WHERE schemaname = 'app' AND tablename = 'sales' AND pubname IN ('p_all', 'p_schema');
 BEGIN;
 $switch;
 ALTER TABLE app.sales ADD COLUMN switched int DEFAULT 7;
 INSERT INTO app.sales (id) VALUES (4);
-COMMIT});
+COMMIT}), 'p_all', 'ROUTE-17.rollback@membership rollback restores the all-tables route before retry');
 is($pub->safe_psql('postgres', q{
 SELECT ddl_sql LIKE '%original%', pub_names @> ARRAY['p_side'],
        'p_all' = ANY(pub_names), 'p_schema' = ANY(pub_names)

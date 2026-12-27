@@ -57,6 +57,13 @@ is($b->safe_psql('postgres', $state), "integer|10|f\n$rows",
 	'TX-13.retry@counter resets only the invalid counter and applies each write once');
 is($c->safe_psql('postgres', $state), "integer|88|t\n$rows",
 	'TX-13.cascade@counter preserves the downstream counter through replay');
+my $definition = q{
+SELECT attname, atttypid::regtype, attidentity FROM pg_attribute
+WHERE attrelid = 'bills'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum};
+is($b->safe_psql('postgres', $definition), "id|integer|a\nstatus|stage|",
+	'TX-13.retry@definition the relay retains GENERATED ALWAYS and the repaired domain');
+is($c->safe_psql('postgres', $definition), "id|integer|a\nstatus|stage|",
+	'TX-13.cascade@definition the last hop retains GENERATED ALWAYS and the domain');
 for my $node ($a, $b)
 {
 	my $name = $node->name;

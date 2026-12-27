@@ -112,13 +112,13 @@ for my $c (@cases)
 	}
 
 	$a->query_safe("BEGIN; INSERT INTO payments VALUES ($marker); $action; COMMIT");
-	check_payment($sub, 'flow', $marker, "$case\@applied");
+	check_payment($b, 'flow', $marker, "$case\@applied");
 	my $rows = "(1,$yes,11)";
 	$rows .= ",(2,$no,11)" unless $site eq 'check';
 	++$marker;
 	$a->query_safe("BEGIN; SELECT ddlsync.refresh_table('$t');
 	    INSERT INTO $t (id,a,b,grp) VALUES $rows; INSERT INTO payments VALUES ($marker); COMMIT");
-	check_payment($sub, 'flow', $marker, "$case\@refreshed");
+	check_payment($b, 'flow', $marker, "$case\@refreshed");
 
 	my @want;
 	push @want, "0,$yes,8" unless $phase eq 'empty';
@@ -166,7 +166,7 @@ for my $c (@cases)
 }
 ++$marker;
 $a->query_safe("INSERT INTO payments VALUES ($marker)");
-check_payment($sub, 'flow', $marker);
+check_payment($b, 'flow', $marker);
 my $payments = 'SELECT id FROM payments ORDER BY id';
 is($b->query_safe($payments), $a->query_safe($payments), 'no skipped or extra transactions');
 $a->quit;

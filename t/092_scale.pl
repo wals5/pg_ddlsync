@@ -67,9 +67,14 @@ SELECT format(\$sql\$
 	diag("$name database bytes " . $node->safe_psql('postgres',
 		'SELECT pg_database_size(current_database())'));
 }
-is($sub->safe_psql('postgres', q{
+my ($stats, $running) = split /\n/, $sub->safe_psql('postgres', q{
 SELECT apply_error_count, sync_table_error_count
-FROM pg_stat_subscription_stats WHERE subname = 'scale'}), '0|0', 'LOAD-05.errors@stats no replay errors');
+FROM pg_stat_subscription_stats WHERE subname = 'scale';
+SELECT subenabled AND EXISTS (
+    SELECT FROM pg_stat_subscription WHERE subid = s.oid AND worker_type = 'apply' AND pid IS NOT NULL)
+FROM pg_subscription s WHERE subname = 'scale'});
+is($stats, '0|0', 'LOAD-05.errors@stats no replay errors');
+is($running, 't', 'LOAD-05.errors@worker the subscription still has an active apply worker');
 $sub->stop;
 $pub->stop;
 done_testing();

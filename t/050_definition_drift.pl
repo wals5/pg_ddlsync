@@ -105,6 +105,10 @@ SELECT ddlsync.refresh_table('quotes');
 INSERT INTO quotes VALUES (1,DEFAULT,'draft',ROW('a',1));
 INSERT INTO payments VALUES (3)});
 check_payment($sub, 'drift', 3);
+is(target(q{SELECT qty, pg_get_expr(d.adbin, d.adrelid)
+FROM quotes, pg_attrdef d
+WHERE id=1 AND adrelid='quotes'::regclass AND adnum=2}), '3|9',
+	'DEP-01.default@write the published value wins while refresh keeps the target default');
 my $offset = -s $sub->logfile;
 publish(q{
 BEGIN;
@@ -112,7 +116,8 @@ UPDATE quotes SET qty=6 WHERE id=1;
 INSERT INTO quotes VALUES (2,8,'done',ROW('b',2));
 INSERT INTO payments VALUES (4);
 COMMIT});
-$sub->wait_for_log(qr/violates check constraint "small"/, $offset);
+ok($sub->wait_for_log(qr/violates check constraint "small"/, $offset),
+	'DEP-01.check@error the local CHECK stops the replicated update');
 $sub->poll_query_until('postgres', "SELECT NOT subenabled FROM pg_subscription WHERE subname='drift'")
   or die 'subscription did not stop';
 my $rows = 'SELECT id,qty,status,(detail).code,price FROM quotes ORDER BY id';

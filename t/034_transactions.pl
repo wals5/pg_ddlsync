@@ -137,6 +137,9 @@ for my $mode (qw(one-transaction separate-commits))
 	is(target("SELECT *, pg_typeof(tag) FROM $table ORDER BY id"),
 		"1|4|new|text\n2|5|fresh|text", "TX-03.$mode\@rows reusing a name replaces the old values and type");
 }
+is(target(q{SELECT column_default FROM information_schema.columns
+WHERE table_schema = 'public' AND table_name = 'orders_single' AND column_name = 'tag'}),
+	q{'new'::text}, 'TX-03.one-transaction@default the replacement keeps its default for future writes');
 
 for my $case (
 	['insert', 'INSERT INTO orders_insert VALUES (3, 6, 30);', "1|4|10\n2|5|10\n3|6|30"],

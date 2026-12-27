@@ -18,7 +18,7 @@ sub migrate
 	my ($sql) = @_;
 	++$marker;
 	$a->query_safe("$sql;\nINSERT INTO payments VALUES ($marker)", verbose => 0);
-	check_payment($sub, 'sales', $marker);
+	check_payment($b, 'sales', $marker);
 }
 
 sub both
@@ -39,10 +39,12 @@ sub rejected
 	is($a->query_safe($events), $before, $check . 'events emits no event');
 }
 
+$a->query_safe(q{CREATE TABLE payments (id int PRIMARY KEY);
+SELECT ddlsync.register_table('payments')});
+$pub->wait_for_catchup('sales');
+
 # identity.sql: change the identity property and widen the same existing column.
 migrate(q{
-CREATE TABLE payments (id int PRIMARY KEY);
-SELECT ddlsync.register_table('payments');
 CREATE TABLE jobs (id int PRIMARY KEY, code int, old int GENERATED ALWAYS AS IDENTITY);
 SELECT ddlsync.register_table('jobs');
 INSERT INTO jobs(id,code) VALUES (1,42);
