@@ -51,9 +51,9 @@ rejected('register', q{SELECT ddlsync.register_table('candidate')},
 migrate(q{
 CREATE TABLE payments(id int PRIMARY KEY);
 SELECT ddlsync.register_table('payments');
-CREATE TABLE items(id int PRIMARY KEY, a regclass, b regclass, x wrapped, y wrapped, tag int);
+CREATE TABLE items(id int PRIMARY KEY, a regclass, b regclass, x wrapped, y wrapped, tag int, span ref_span);
 SELECT ddlsync.register_table('items');
-INSERT INTO items VALUES (1,'alpha','beta','(alpha,8)','(beta,2)',0)});
+INSERT INTO items VALUES (1,'alpha','beta','(alpha,8)','(beta,2)',0,ref_span('alpha',NULL))});
 
 for my $spec (
 	['anonymous', 'int', 'btrecordcmp(ROW(a), ROW(b))'],
@@ -64,6 +64,10 @@ for my $spec (
 	['multi', 'bool', '(x,id) < (y,id)', 'REF-12'],
 	['arrays', 'bool', '(ARRAY[a],id) < (ARRAY[b],id)', 'REF-12'],
 	['tuples', 'bool', '(ROW(a),id) < (ROW(b),id)', 'REF-12'],
+	['before', 'bool', 'ref_span(NULL,a) << ref_span(b,NULL)', 'REF-13'],
+	['contains', 'bool', 'ref_span(a,NULL) @> b', 'REF-13'],
+	['bounds', 'regclass', q{lower(ref_spans(ref_span(a,a,'[]'),ref_span(b,b,'[]')))}, 'REF-13'],
+	['column', 'bool', 'span @> b', 'REF-13'],
 	['domain', 'bool', 'record_lt(x::wrapped_ref, y::wrapped_ref)'],
 	['least', 'wrapped', 'least(x,y)'],
 	['sort', 'wrapped[]', 'array_sort(ARRAY[x,y])'],
@@ -84,6 +88,7 @@ ALTER TABLE items
     ADD span_cmp int GENERATED ALWAYS AS
         (range_cmp(int4range((x).n,NULL),int4range((y).n,NULL))) STORED,
     ADD pair_lt bool GENERATED ALWAYS AS (((x).n,id) < ((y).n,id+1)) STORED,
+    ADD inside bool GENERATED ALWAYS AS (int4range(1,id+1) @> (x).n) STORED,
     ADD sorted amount[] GENERATED ALWAYS AS (array_sort(ARRAY[ROW((x).n)::amount,ROW((y).n)::amount])) STORED;
 SELECT ddlsync.refresh_table('items');
 INSERT INTO items(id,a,b,x,y,tag) VALUES (2,'beta','beta','(beta,2)','(beta,2)',0)});
@@ -93,6 +98,8 @@ for my $node ($pub, $sub)
 		"1|f|f\n2|t|t", 'REF-11.equal@' . $node->name . ' anonymous and named equality');
 	is($node->safe_psql('postgres', 'SELECT id,pair_lt FROM items ORDER BY id'),
 		"1|f\n2|t", 'REF-12.numeric@' . $node->name . ' second field breaks the numeric tie');
+	is($node->safe_psql('postgres', 'SELECT id,inside FROM items ORDER BY id'),
+		"1|f\n2|t", 'REF-13.numeric@' . $node->name . ' ordinary range containment');
 	is($node->safe_psql('postgres', 'SELECT id,cmp,span_cmp,sorted FROM items ORDER BY id'),
 		"1|1|1|{(2),(8)}\n2|0|0|{(2),(2)}", 'REF-11.numeric@' . $node->name . ' numeric comparison and sort');
 }

@@ -922,6 +922,7 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
+static bool types_have_references(List *types);
 static bool ordered_values_have_references(List *args);
 
 /* Built-in reg* types have an implicit binary cast to oid. */
@@ -959,10 +960,44 @@ numeric_reference_cast(Oid from, Oid to)
 	return number == OIDOID || number == INT2OID || number == INT4OID || number == INT8OID;
 }
 
+/*
+ * Range construction, containment and multirange normalization can all
+ * compare bounds. Reject computations on these types as one family instead
+ * of trying to enumerate operators or user-defined range constructors.
+ */
+static bool
+is_reference_range(Oid type)
+{
+	char		kind;
+
+	/* No built-in range has an object reference subtype. */
+	if (type < FirstNormalObjectId)
+		return false;
+	kind = get_typtype(getBaseType(type));
+	return (kind == TYPTYPE_RANGE || kind == TYPTYPE_MULTIRANGE) &&
+		types_have_references(list_make1_oid(type));
+}
+
 /* Both operators and direct function calls can order nested values. */
 static bool
-orders_references(Oid fn, List *args)
+orders_references(Node *node, Oid fn, List *args)
 {
+	ListCell   *lc;
+
+	if (!OidIsValid(fn))
+		return false;
+	if (is_reference_range(exprType(node)))
+		return true;
+	foreach(lc, args)
+	{
+		Oid			type = exprType(lfirst(lc));
+
+		if (IsA(node, ScalarArrayOpExpr) && foreach_current_index(lc) == 1)
+			type = get_base_element_type(type);
+		if (is_reference_range(type))
+			return true;
+	}
+
 	switch (fn)
 	{
 		case F_ARRAY_LT:
@@ -987,16 +1022,6 @@ orders_references(Oid fn, List *args)
 		case F_RECORD_IMAGE_GT:
 		case F_RECORD_IMAGE_GE:
 		case F_BTRECORDIMAGECMP:
-		case F_RANGE_LT:
-		case F_RANGE_LE:
-		case F_RANGE_GT:
-		case F_RANGE_GE:
-		case F_RANGE_CMP:
-		case F_MULTIRANGE_LT:
-		case F_MULTIRANGE_LE:
-		case F_MULTIRANGE_GT:
-		case F_MULTIRANGE_GE:
-		case F_MULTIRANGE_CMP:
 			return ordered_values_have_references(args);
 		default:
 			return false;
@@ -1072,7 +1097,7 @@ contains_local_oid(Node *node, void *context)
 			arg = linitial(args);
 	}
 
-	if (orders_references(fn, args))
+	if (orders_references(node, fn, args))
 		return true;
 	if (fn == F_OIDEQ || fn == F_OIDNE)
 	{
@@ -1442,6 +1467,26 @@ queue_type_members(List *types, Form_pg_type type)
 	return types;
 }
 
+static bool
+types_have_references(List *types)
+{
+	for (int i = 0; i < list_length(types); i++)
+	{
+		Oid			oid = list_nth_oid(types, i);
+		HeapTuple	tup;
+
+		if (is_oid_alias(oid))
+			return true;
+		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
+		if (!HeapTupleIsValid(tup))
+			elog(ERROR, "cache lookup failed for type %u", oid);
+		types = queue_type_members(types, (Form_pg_type) GETSTRUCT(tup));
+		ReleaseSysCache(tup);
+	}
+	list_free(types);
+	return false;
+}
+
 /* Anonymous records have no catalog descriptor. Inspect their output fields. */
 static bool
 anonymous_row_has_reference(Node *node, void *context)
@@ -1473,21 +1518,7 @@ ordered_values_have_references(List *args)
 		else
 			types = list_append_unique_oid(types, type);
 	}
-	for (int i = 0; i < list_length(types); i++)
-	{
-		Oid			oid = list_nth_oid(types, i);
-		HeapTuple	tup;
-
-		if (is_oid_alias(oid))
-			return true;
-		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
-		if (!HeapTupleIsValid(tup))
-			elog(ERROR, "cache lookup failed for type %u", oid);
-		types = queue_type_members(types, (Form_pg_type) GETSTRUCT(tup));
-		ReleaseSysCache(tup);
-	}
-	list_free(types);
-	return false;
+	return types_have_references(types);
 }
 
 /* Follow direct types and function or operator results in pg_depend. */
