@@ -25,6 +25,7 @@ SELECT ddlsync.register_table('public.payments');
 SET client_min_messages = warning;
 SET TIME ZONE 'UTC'});
 $b->query_safe("SET TIME ZONE 'UTC'");
+$pub->wait_for_catchup('grid');
 
 sub definition
 {
@@ -48,14 +49,15 @@ sub progress
 {
 	++$marker;
 	$a->query_safe("INSERT INTO public.payments VALUES ($marker)");
-	check_payment($sub, 'grid', $marker, shift);
+	check_payment($b, 'grid', $marker, shift);
 }
 
 sub check_table
 {
-	my ($case, $dropped) = @_;
+	my ($case, $dropped, $before) = @_;
 	progress($case ? "$case\@progress" : undef);
 	my $expected = definition($a);
+	is($expected, $before, 'original definition preserved') if defined $before;
 	if ($case)
 	{
 		my $status = $dropped ? 'missing table' : 'registered';
@@ -146,10 +148,9 @@ SET ROLE migration});
 		{
 			rejected($pub, "SET ROLE migration; $spec->{ddl}", $error);
 		}
-		is(definition($a), $before, 'original definition preserved');
 		is(rows($a), $old, 'original rows preserved');
 		is($a->query_safe($properties), $original, 'comment and storage unchanged');
-		check_table($case);
+		check_table($case, 0, $before);
 		is($b->query_safe($properties), $original, 'no remote side effects');
 		write_rows("INSERT INTO orders (id, qty, note) VALUES (90,9,'next')");
 	}

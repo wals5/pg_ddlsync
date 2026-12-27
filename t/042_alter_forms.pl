@@ -34,12 +34,13 @@ RESET ROLE;
 SELECT ddlsync.register_table('orders');
 SET ROLE merchant;
 INSERT INTO orders VALUES (1,4,'old','{"ok":true}','(3,4)',NULL)});
+$pub->wait_for_catchup('forms');
 
 sub progress
 {
 	++$marker;
 	$a->query_safe("INSERT INTO payments VALUES ($marker)");
-	check_payment($sub, 'forms', $marker, shift);
+	check_payment($b, 'forms', $marker, shift);
 }
 
 sub events

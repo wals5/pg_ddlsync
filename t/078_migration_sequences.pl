@@ -16,6 +16,7 @@ my $b = $sub->background_psql('postgres');
 $_->set_query_timer_restart() for ($a, $b);
 $a->query_safe(q{CREATE TABLE payments(id int PRIMARY KEY);
 SELECT ddlsync.register_table('payments')}, verbose => 0);
+$pub->wait_for_catchup('sales');
 # Only this session uses the native table, which shadows public.<name>.
 $b->query_safe('SET pg_ddlsync.enabled = off', verbose => 0);
 
@@ -122,7 +123,7 @@ for my $seed (19, 97, split /,/, $ENV{PG_DDLSYNC_SEEDS} // '')
 		}
 		++$marker;
 		$a->query_safe("INSERT INTO payments VALUES ($marker)", verbose => 0);
-		check_payment($sub, 'sales', $marker, "payment $marker $label");
+		check_payment($b, 'sales', $marker, "payment $marker $label");
 		($cols, $rows) = snapshot($b, "pg_temp.$table");
 		for my $side (['pub', $a], ['sub', $b])
 		{

@@ -57,7 +57,7 @@ jobs:
 
       - name: Run SQL regression and TAP tests
         working-directory: postgres
-        run: make -j"$(nproc)" -C contrib/pg_ddlsync check
+        run: make -j"$(nproc)" -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 3"
 
       - name: Check case IDs and required observations against the test matrix
         working-directory: postgres/contrib/pg_ddlsync

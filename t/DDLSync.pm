@@ -7,6 +7,7 @@ use Exporter 'import';
 use PostgreSQL::Test::Cluster;
 use PostgreSQL::Test::Utils;
 use Test::More ();
+use Time::HiRes qw(time usleep);
 
 our @EXPORT_OK = qw(node subscribe wait_ready wait_channel check_payment failover_standby);
 
@@ -95,11 +96,34 @@ sub check_payment
 {
 	my ($sub, $name, $marker, $label) = @_;
 	my $payment = "SELECT count(*) FROM public.payments WHERE id = $marker";
-	$sub->poll_query_until('postgres', qq{
+	# Matrix loops pass an existing session after the payments table is ready.
+	# Read the count and subscription state in the same snapshot on each try.
+	my $sql = qq{SELECT subenabled, ($payment)
+FROM pg_subscription WHERE subname = '$name'};
+	my $state;
+	if ($sub->can('query_safe'))
+	{
+		my $deadline = time + $PostgreSQL::Test::Utils::timeout_default;
+		my $delay = 2_000;
+		while (1)
+		{
+			$state = $sub->query_safe($sql, verbose => 0);
+			last if $state ne 't|0';
+			die "timed out waiting for payment $marker on $name" if time >= $deadline;
+			usleep($delay);
+			$delay *= 2 if $delay < 64_000;
+		}
+	}
+	else
+	{
+		# A fresh subscriber may still be creating the table.
+		$sub->poll_query_until('postgres', qq{
 SELECT NOT subenabled OR ($payment) = 1
 FROM pg_subscription WHERE subname = '$name'})
-	  or die "timed out waiting for payment $marker on $name";
-	Test::More::is($sub->safe_psql('postgres', $payment), '1', $label // "payment $marker arrived once")
+		  or die "timed out waiting for payment $marker on $name";
+		$state = $sub->safe_psql('postgres', $sql);
+	}
+	Test::More::is($state, 't|1', $label // "payment $marker arrived once")
 	  or Test::More::BAIL_OUT("apply stopped on $name");
 }
 
