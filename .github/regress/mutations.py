@@ -43,10 +43,11 @@ MUTATIONS = [
     ("053", "LOCALE-07.rules@rules", "tools/schema.sql",
      "coalesce(db.daticurules, co.collicurules)", "co.collicurules"),
     ("093", "CON-08.option-commit@subscription", C,
-     "LockRelationOid(cmd->registry, RowExclusiveLock);",
-     "LockRelationOid(cmd->registry, AccessShareLock);"),
+     "lock_stored_addition(cmd->registry, alter);", "(void) 0;"),
     ("095", "DEP-17.circle-array-expression@error", C,
      "type == CIRCLEOID;", "false;"),
+    ("096", "CON-10.commit@atomic", C,
+     "lock_stored_addition(registry, castNode(AlterTableStmt, raw->stmt));", "(void) 0;"),
 ]
 
 

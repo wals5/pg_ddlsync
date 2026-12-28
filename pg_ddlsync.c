@@ -2936,6 +2936,36 @@ lock_replay_target(Oid registry, const DDLEvent *event, LOCKMODE lockmode)
 	return relid;
 }
 
+/*
+ * A publisher and a relay must both serialize with prepare_publication()
+ * before locking the ALTER target. An implicit publication can release its
+ * table lock before commit. STORED is still an inline constraint here.
+ */
+static void
+lock_stored_addition(Oid registry, AlterTableStmt *alter)
+{
+	if (alter->objtype != OBJECT_TABLE)
+		return;
+	foreach_node(AlterTableCmd, subcmd, alter->cmds)
+	{
+		ColumnDef  *column;
+
+		if (subcmd->subtype != AT_AddColumn || !subcmd->def ||
+			!IsA(subcmd->def, ColumnDef))
+			continue;
+		column = castNode(ColumnDef, subcmd->def);
+		foreach_node(Constraint, constraint, column->constraints)
+		{
+			if (constraint->contype == CONSTR_GENERATED &&
+				constraint->generated_kind == ATTRIBUTE_GENERATED_STORED)
+			{
+				LockRelationOid(registry, RowExclusiveLock);
+				return;
+			}
+		}
+	}
+}
+
 static void
 apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			const char *op_name)
@@ -3080,6 +3110,8 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 					 errmsg("pg_ddlsync event must contain exactly one DDL command")));
 
 		raw = linitial_node(RawStmt, stmts);
+		if (IsA(raw->stmt, AlterTableStmt))
+			lock_stored_addition(registry, castNode(AlterTableStmt, raw->stmt));
 		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
@@ -5281,42 +5313,13 @@ check_owned_by(DDLCommand *cmd, List *options)
 	}
 }
 
-/* Before parse analysis, STORED is still an inline constraint. */
-static bool
-adds_stored_column(List *cmds)
-{
-	foreach_node(AlterTableCmd, subcmd, cmds)
-	{
-		ColumnDef  *column;
-
-		if (subcmd->subtype != AT_AddColumn || !subcmd->def ||
-			!IsA(subcmd->def, ColumnDef))
-			continue;
-		column = castNode(ColumnDef, subcmd->def);
-		foreach_node(Constraint, constraint, column->constraints)
-		{
-			if (constraint->contype == CONSTR_GENERATED &&
-				constraint->generated_kind == ATTRIBUTE_GENERATED_STORED)
-				return true;
-		}
-	}
-	return false;
-}
-
 static void
 prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 {
 	LOCKMODE	mode = AlterTableGetLockLevel(alter->cmds);
 	Oid			relid;
 
-	/*
-	 * An implicit publication can finish checking this table and release
-	 * its table lock before commit. Serialize with prepare_publication()
-	 * in registration's lock order, before taking the ALTER target lock.
-	 */
-	if (alter->objtype == OBJECT_TABLE && adds_stored_column(alter->cmds))
-		LockRelationOid(cmd->registry, RowExclusiveLock);
-
+	lock_stored_addition(cmd->registry, alter);
 	relid = alter->objtype == OBJECT_INDEX
 		? lock_ddl_target(alter->relation, true, mode, false)
 		: AlterTableLookupRelation(alter, mode);
