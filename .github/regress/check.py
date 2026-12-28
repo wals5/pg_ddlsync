@@ -114,7 +114,7 @@ def collect(files, parsed, builtins, names):
     return shapes
 
 
-def rewrite_actions(src, plugin):
+def rewrite_actions(src, plugin, types):
     """Find raw ALTER actions whose core preparation or execution can request a rewrite."""
     core = (src / "backend/commands/tablecmds.c").read_text()
     grammar = (src / "backend/parser/gram.y").read_text()
@@ -136,15 +136,18 @@ def rewrite_actions(src, plugin):
     local_or_rejected = {"AT_SetLogged", "AT_SetUnLogged", "AT_SetAccessMethod"}
     validate = plugin.split("\nvalidate_alter_table_cmds_pre(", 1)[1].split("\n}", 1)[0]
     cases = set(re.findall(r"case (AT_\w+):", validate))
-    if actions - cases or not local_or_rejected <= actions:
+    if cases != types or not raw <= types:
+        raise RuntimeError(f"review AlterTableType cases {sorted((cases ^ types) | (raw - types))}")
+    print(f"ALTER cases {len(cases)}/{len(types)}, {len(raw)} raw grammar actions")
+    if not local_or_rejected <= actions:
         raise RuntimeError(f"review ALTER classifications for {sorted(actions)}")
     print(f"PG rewrite producers {sorted(writers)}")
     print(f"Raw rewrite actions {sorted(actions)}")
     return actions - local_or_rejected
 
 
-def compare_rewrites(observed):
-    actions = rewrite_actions(PG / "src", (EXT / "pg_ddlsync.c").read_text())
+def compare_rewrites(observed, types):
+    actions = rewrite_actions(PG / "src", (EXT / "pg_ddlsync.c").read_text(), types)
     keys = {"AT_AlterColumnType": "type", "AT_AddColumn": "add", "AT_SetExpression": "expr"}
     if keys.keys() != actions:
         raise RuntimeError(f"review rewrite probes for {keys.keys() ^ actions}")
@@ -180,7 +183,7 @@ AND typtype IN ('b','r','m') AND left(typname,1)<>'_'"""], text=True)
     reference = collect(pg, parsed, builtins, enums)
     print(f"pg_ddlsync (SQL regression and {len(logs)} node logs)")
     observed = collect(ext, parsed, builtins, enums)
-    failed = compare_rewrites(observed)
+    failed = compare_rewrites(observed, set(enums["alter"]))
     print("Syntax presence includes expected rejections and local operations.")
     for category in ("alter", "combined", "ordered", "index_alter", "index",
                      "kind", "constraint", "rename", "comment", "schema", "drop",

@@ -20,18 +20,18 @@ WITNESS = {
     "ddlsync_refresh_table": "REG-01.refresh@subscriber",
     "ddlsync_check_downstream": "ROUTE-09.covered-relay@coverage",
     "ddlsync_ProcessUtility": "MIX-24.add-first@events",
-    "guard_cascade": "REG-03.cascade@error",
+    "guard_cascade": "BOUND-04.subscriber@error",
     "migration_xact": "ROUTE-15.named@atomic",
     "migration_subxact": "ROUTE-15.scoped@write",
-    "check_ddl_slot_names": "ROUTE-15.named@state",
+    "check_ddl_slot_names": "ROUTE-14.duplicate@diagnostic",
     "channel_insert": "CON-12.commit@subscriber",
     "channel_multi_insert": "CHAN-01.copy@error",
     "channel_update": "CHAN-01.update@error",
     "channel_delete": "REC-16.cleanup@removed",
     "channel_toast_am": "CHAN-01.indexed@storage",
-    "check_early_index_refs": "DEP-13.ordered@local",
+    "check_early_index_refs": "DEP-13.domain@error",
     "check_inheritance_peers": "BOUND-02.create@error",
-    "check_truncate_acl": "TX-06.commit@orders",
+    "check_truncate_acl": "TX-06.denied@diagnostic",
     "collect_rebuild_context": "DEP-14.check-float@error",
     "compare_enum_types": "DEP-03.expression@labels",
     "contains_local_oid": "REF-12.tuples@error",
@@ -49,6 +49,17 @@ WITNESS = {
 # PG19 ExecInsert requires an index to take the speculative branch. The
 # channel is index-free and adding an index must fail. Check the precondition.
 BOUNDARY = {"channel_speculative_insert": "CHAN-01.indexed@indexes"}
+
+
+# All operation names share a single insert callback. Require a separate
+# end-to-end observation for each of them, including relay delivery.
+EVENTS = {
+    "register_table": "CON-13.move-commit@subscriber",
+    "unregister_table": "REG-01.unregister@rows",
+    "drop_table": "OBJ-02.live@definition",
+    "check_enums": "DEP-03.alter@rows",
+    "ddl": "MIX-24.type-first@rows-c",
+}
 
 
 def profiles(directory):
@@ -69,7 +80,8 @@ def profiles(directory):
 def verify(graph, hits, observations):
     sql = Path("pg_ddlsync--1.0.sql").read_text()
     exports = set(re.findall(r"'MODULE_PATHNAME',\s*'(\w+)'", sql))
-    declared = set(re.findall(r"PG_FUNCTION_INFO_V1\((\w+)\)", Path("pg_ddlsync.c").read_text()))
+    plugin = Path("pg_ddlsync.c").read_text()
+    declared = set(re.findall(r"PG_FUNCTION_INFO_V1\((\w+)\)", plugin))
     if not exports or declared != exports:
         raise SystemExit(f"SQL/C exports disagree {declared ^ exports}")
     # GCC records address-taken functions including walkers, callbacks and
@@ -86,6 +98,14 @@ def verify(graph, hits, observations):
         if not script or (name in WITNESS and script not in hits[name]):
             missing.append(f"{name} requires {label} in {script or 'a passing script'}")
         print(f"{name} {'boundary' if name in BOUNDARY else 'via'} {label} ({script})")
+    operations = set(re.findall(r'\[DDL_\w+\]\s*=\s*"(\w+)"', plugin))
+    if operations != EVENTS.keys():
+        raise SystemExit(f"review channel operations {sorted(operations ^ EVENTS.keys())}")
+    for op, label in EVENTS.items():
+        script = observations.get(label)
+        if script not in hits["write_event"] & hits["apply_event"]:
+            missing.append(f"{op} requires send and apply in the script for {label}")
+        print(f"{op} via {label} ({script})")
     for name, scripts in hits.items():
         if not scripts and name not in BOUNDARY:
             missing.append(f"no TAP execution of {name}")
