@@ -356,6 +356,7 @@ Run these scenarios with ordinary application sessions. In a transaction that to
 | CON-03 | P1 | Hold a migration open on orders on A. Migrate payments from another session. | commit-orders, abort-orders | concurrent, outcome | The independent migration can finish before orders is released. Check both tables after the first session commits or aborts. |
 | CON-04 | P0 | Two sessions try to remove the two remaining publication routes, one each. | read-committed, repeatable-read | wait, rejected, rows | Exactly one removal commits. Verify a surviving route with a new default and a row that uses it. |
 | CON-05 | P0 | Lock two tables in opposite order, time out one migration and retry. | retry | rejected, diagnostic, events, rollback-source, registry-source, rollback-sink, registry-sink, committed, rows | The failed migration emits no events. Its retry changes each intended row once. |
+| CON-06 | P0 | Register an invoice table with a stored tax column while another session enables `publish_generated_columns = 'stored'` on its all-tables publication. Start the named operation first. | register, option × commit, abort | wait, result, catalog, rows, subscription<br>register-abort, option-commit @retry | **Wait**. Reject the second operation after commit and allow it after rollback. Check the publication, registry and channel. If the option takes effect, restore `'none'` and register. B computes tax on the first insert and stays enabled with zero apply errors. |
 
 ## Subscriptions and routing
 
