@@ -17,13 +17,15 @@ $pub->safe_psql('postgres', q{
 CREATE TABLE orders(id int PRIMARY KEY);
 CREATE TABLE items(id int PRIMARY KEY);
 CREATE TABLE bills(id int PRIMARY KEY);
+CREATE TABLE tickets(id int PRIMARY KEY);
 CREATE TABLE receipts(id int PRIMARY KEY);
-ALTER PUBLICATION p_biz ADD TABLE orders, items, receipts;
-ALTER PUBLICATION p_pay ADD TABLE bills, receipts;
+ALTER PUBLICATION p_biz ADD TABLE orders, items, receipts, tickets;
+ALTER PUBLICATION p_pay ADD TABLE bills, receipts, tickets;
 SELECT ddlsync.register_table('orders');
 SELECT ddlsync.register_table('items');
 SELECT ddlsync.register_table('bills');
 SELECT ddlsync.register_table('receipts');
+SELECT ddlsync.register_table('tickets');
 INSERT INTO orders VALUES(1)});
 $pub->wait_for_catchup($_) for qw(sales payments);
 
@@ -179,13 +181,23 @@ RESET pg_ddlsync.required_ddl_slots;
 ALTER TABLE bills ADD COLUMN discarded int;
 ROLLBACK TO trial;
 RESET pg_ddlsync.required_ddl_slots});
+# Same publication set and subtransaction. Only the last slot differs.
+my $named = $pub->background_psql('postgres', on_error_stop => 0);
+$named->query_safe(qq{
+BEGIN;
+$sales
+ALTER TABLE tickets ADD COLUMN qty int DEFAULT 1;
+ALTER TABLE tickets ALTER COLUMN qty SET DEFAULT 2;
+SET LOCAL pg_ddlsync.required_ddl_slots = 'payments';
+ALTER TABLE tickets RENAME COLUMN qty TO amount;
+INSERT INTO tickets(id) VALUES (1)});
 my $fanout = $pub->background_psql('postgres', on_error_stop => 0);
 $fanout->query_safe("BEGIN; $all ALTER TABLE receipts ADD COLUMN amount int");
 $bank->safe_psql('postgres', 'ALTER SUBSCRIPTION payments DISABLE');
 $pub->poll_query_until('postgres',
 	q{SELECT NOT active FROM pg_replication_slots WHERE slot_name='payments'})
   or die 'payments still connected';
-for my $case (['mixed', $mixed], ['outer', $outer])
+for my $case (['mixed', $mixed], ['outer', $outer], ['named', $named])
 {
 	my ($name, $session) = @$case;
 	my ($state, $failed) = $session->query("COMMIT;\n\\echo :SQLSTATE");
@@ -193,13 +205,20 @@ for my $case (['mixed', $mixed], ['outer', $outer])
 	ok($failed, "ROUTE-15.$name\@rejected $name transaction rejects an inactive destination");
 	is($state, '55000', "ROUTE-15.$name\@state the original readiness policy survives");
 }
+is($pub->safe_psql('postgres', q{
+SELECT count(*), (SELECT count(*) FROM tickets),
+       (SELECT count(*) FROM ddlsync.ddl_channel WHERE table_name='tickets' AND op_type='ddl')
+FROM pg_attribute WHERE attrelid='tickets'::regclass AND attnum>0}),
+	'1|0|0', 'ROUTE-15.named@atomic no column, row or DDL event survived');
 $scoped->query_safe('COMMIT');
 $scoped->quit;
-$pub->safe_psql('postgres', 'INSERT INTO items (id, original, cost) VALUES (1, 9, 12)');
+$pub->safe_psql('postgres', 'INSERT INTO items (id, original, cost) VALUES (1, 9, 12); INSERT INTO tickets(id) VALUES(2)');
 $pub->wait_for_catchup('sales');
 is($shop->safe_psql('postgres', q{
 SELECT attname FROM pg_attribute WHERE attrelid='items'::regclass AND attnum>0 ORDER BY attnum}),
 	"id\noriginal\ncost", 'ROUTE-15.scoped@rows rollback and skipped index leave no broader requirement');
+is($shop->safe_psql('postgres', 'TABLE tickets'), '2',
+	'ROUTE-15.named@next only the subsequent row arrives with the original definition');
 is($shop->safe_psql('postgres', 'TABLE items'), '1|9|12',
 	'ROUTE-15.scoped@write a fresh write uses both committed columns while payments is offline');
 
