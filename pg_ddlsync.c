@@ -2917,15 +2917,21 @@ replay_heap_lockmode(Node *stmt)
 	return AccessExclusiveLock;
 }
 
+/* Recheck the qualified name if the table moves during the lock wait. */
+static Oid
+lock_event_table(const DDLEvent *event, LOCKMODE lockmode)
+{
+	RangeVar   *target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
+
+	return RangeVarGetRelid(target, lockmode, true);
+}
+
 static Oid
 lock_replay_target(Oid registry, const DDLEvent *event, LOCKMODE lockmode)
 {
-	RangeVar   *target;
-	Oid			relid;
+	Oid			relid = lock_event_table(event, lockmode);
 	XLogRecPtr	lsn;
 
-	target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
-	relid = RangeVarGetRelid(target, lockmode, true);
 	if (!OidIsValid(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_TABLE),
@@ -3005,7 +3011,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 		/* Even an existing, unmapped table needs a stable schema name. */
 		nspoid = lock_schema_by_name(event->schema, AccessShareLock, true);
 		relid = OidIsValid(nspoid)
-			? get_relname_relid(event->table, nspoid) : InvalidOid;
+			? lock_event_table(event, AccessShareLock) : InvalidOid;
 
 		if (!OidIsValid(relid))
 		{
@@ -3046,7 +3052,6 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			XLogRecPtr	lsn;
 			char		srstate;
 
-			LockRelationOid(relid, AccessShareLock);
 			subrel = table_open(relid, NoLock);
 			validate_managed_table(subrel);
 			(void) build_column_signature(subrel, col_sig);
