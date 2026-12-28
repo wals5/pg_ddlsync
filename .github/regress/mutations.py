@@ -51,8 +51,8 @@ MUTATIONS = [
     ("066", "ROUTE-15.named@atomic", C,
      "same_names(slots, pending_routes->slots)", "true"),
     ("097", "MIX-24.add-first@columns-c", C,
-     "column_cmds = lappend(column_cmds, format_default_change(schema, table, cname, NULL));",
-     "column_cmds = list_make1(format_default_change(schema, table, cname, NULL));"),
+     "reset_defaults = lappend(reset_defaults, cname);",
+     "reset_defaults = list_make1(cname);"),
 ]
 
 

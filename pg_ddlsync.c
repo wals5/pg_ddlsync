@@ -4705,13 +4705,12 @@ finish_alter_table(DDLCommand *command)
 	Relation	rel = table_open(relid, AccessShareLock);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_defaults = NIL;
-	List	   *column_cmds = NIL;
+	List	   *reset_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *renamed_indexes;
 	List	   *remaining = NIL;
 	List	   *checks = NIL;
-	StringInfoData type_sql = {0};
-	StringInfoData expr_sql = {0};
+	StringInfoData rewrite = {0};
 	bool		check_enums = false;
 	bool		has_ri = false;
 	ListCell   *lc;
@@ -4799,39 +4798,23 @@ finish_alter_table(DDLCommand *command)
 		else if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			StringInfo	sql = cmd->subtype == AT_AlterColumnType ? &type_sql : &expr_sql;
 
 			if (!AttributeNumberIsValid(attnum))
 				elog(ERROR, "altered column \"%s\" not found", cmd->name);
 
-			begin_alter_action(sql, schema, table);
-			appendStringInfo(sql, "ALTER COLUMN %s ", quote_identifier(cmd->name));
+			begin_alter_action(&rewrite, schema, table);
+			appendStringInfo(&rewrite, "ALTER COLUMN %s ", quote_identifier(cmd->name));
 			if (cmd->subtype == AT_AlterColumnType)
-				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
+				appendStringInfo(&rewrite, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
 			else
-				appendStringInfo(sql, "SET EXPRESSION AS (%s)",
+				appendStringInfo(&rewrite, "SET EXPRESSION AS (%s)",
 								 generation_expression(rel, attnum, renamed_indexes));
 		}
-	}
-
-	/*
-	 * Core adds columns before validating a type rewrite. A whole-row
-	 * CHECK can need their backfilled values, so include all additions
-	 * in the same ALTER as the type changes. Without a type change keep
-	 * the separate ADD COLUMN events and their default resets in order.
-	 */
-	foreach(lc, alter->cmds)
-	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype == AT_AddColumn)
+		else if (cmd->subtype == AT_AddColumn)
 		{
-			const char *cname = castNode(ColumnDef, cmd->def)->colname;
+			char	   *cname = castNode(ColumnDef, cmd->def)->colname;
 			AttrNumber	attnum;
 			Form_pg_attribute att;
-			StringInfoData add_sql = {0};
-			StringInfo	sql = type_sql.data ? &type_sql : &add_sql;
-			bool		inherited;
 
 			if (SPI_fnumber(pre->desc, cname) > 0)
 				continue;
@@ -4841,43 +4824,35 @@ finish_alter_table(DDLCommand *command)
 				elog(ERROR, "newly added column \"%s\" not found", cname);
 			att = TupleDescAttr(desc, attnum - 1);
 
-			begin_alter_action(sql, schema, table);
-			appendStringInfoString(sql, "ADD COLUMN ");
-			format_column_def(rel, att, sql, renamed_indexes);
+			begin_alter_action(&rewrite, schema, table);
+			appendStringInfoString(&rewrite, "ADD COLUMN ");
+			format_column_def(rel, att, &rewrite, renamed_indexes);
 
 			/*
 			 * Use the publisher's inherited default (including NULL) for
 			 * old rows. Drop the temporary override in the same transaction
 			 * so later ALTER DOMAIN changes still affect the column.
 			 */
-			inherited = !att->atthasdef && get_typtype(att->atttypid) == TYPTYPE_DOMAIN;
-			if (inherited)
+			if (!att->atthasdef && get_typtype(att->atttypid) == TYPTYPE_DOMAIN)
 			{
 				Node	   *expr = get_typdefault(att->atttypid);
 
 				check_early_index_refs(expr, renamed_indexes);
-				appendStringInfo(sql, " DEFAULT %s",
+				appendStringInfo(&rewrite, " DEFAULT %s",
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
+				reset_defaults = lappend(reset_defaults, cname);
 			}
-			check_enums = true;
-			if (!type_sql.data)
-				column_cmds = lappend(column_cmds, sql->data);
-			if (inherited)
-				column_cmds = lappend(column_cmds, format_default_change(schema, table, cname, NULL));
 		}
 	}
 
-	if (type_sql.data)
-		emit_command(command, DDL_EXEC, type_sql.data);
-	foreach_ptr(char, sql, column_cmds)
-		emit_command(command, DDL_EXEC, sql);
-
-	/* A shared CHECK must see all replacement expressions in one rewrite. */
-	if (expr_sql.data)
-	{
-		check_enums = true;
-		emit_command(command, DDL_EXEC, expr_sql.data);
-	}
+	/*
+	 * Let core order the passes and validate CHECKs and unique indexes
+	 * once, against the completed row, including all generated values.
+	 */
+	if (rewrite.data)
+		emit_command(command, DDL_EXEC, rewrite.data);
+	foreach_ptr(char, name, reset_defaults)
+		emit_command(command, DDL_EXEC, format_default_change(schema, table, name, NULL));
 
 	/*
 	 * A column's attnotnull flag does not describe the name or validation
@@ -4972,7 +4947,7 @@ finish_alter_table(DDLCommand *command)
 	}
 
 	/* One check against the final layout, in the same transaction. */
-	if (check_enums || type_sql.data)
+	if (check_enums || rewrite.data)
 		emit_enum_check(command, rel);
 	table_close(rel, AccessShareLock);
 }

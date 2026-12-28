@@ -103,14 +103,14 @@ ALTER TABLE orders ADD COLUMN tax int DEFAULT 1, ADD COLUMN note text;
 ALTER TABLE orders RENAME COLUMN note TO memo;
 });
 $pub->wait_for_catchup('s');
-is($pub->safe_psql('postgres', $events), $before + 3,
-	'two subcommands and one rename emit exactly three events');
+is($pub->safe_psql('postgres', $events), $before + 2,
+	'one combined column change and one rename emit exactly two events');
 is($sub->safe_psql('postgres', $columns), "id\nqty\nprice\ntax\nmemo",
 	'replay creates the columns before renaming one');
 $pub->safe_psql('postgres', 'CREATE SCHEMA other');
 my ($failed) = $pub->psql('postgres', 'ALTER TABLE orders SET SCHEMA other');
 isnt($failed, 0, 'unsupported schema move fails');
-is($pub->safe_psql('postgres', $events), $before + 3,
+is($pub->safe_psql('postgres', $events), $before + 2,
 	'a rejected change emits no event');
 
 # Local TRUNCATE is a data operation, but can still break replication.
