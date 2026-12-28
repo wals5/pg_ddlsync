@@ -172,7 +172,8 @@ CROSS JOIN LATERAL (
            jsonb_build_object('provider', coalesce(db.datlocprovider, co.collprovider),
                'locale', coalesce(db.datlocale, co.colllocale, db.datcollate, co.collcollate),
                'ctype', coalesce(db.datctype, co.collctype),
-               'deterministic', co.collisdeterministic, 'rules', co.collicurules,
+               'deterministic', co.collisdeterministic,
+               'rules', coalesce(db.daticurules, co.collicurules),
                'recorded', coalesce(db.datcollversion, co.collversion),
                'actual', pg_collation_actual_version(co.oid))::text
     FROM pg_collation co

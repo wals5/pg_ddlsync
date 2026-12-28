@@ -354,6 +354,43 @@ SET pg_ddlsync.require_ready_slot = off;
 		'LOCALE-06.default@index the index key alone exposes the mismatch');
 };
 
+subtest 'LOCALE-07 database ICU rules' => sub {
+	plan skip_all => 'requires ICU' unless check_pg_config('#define USE_ICU 1');
+	my @dbs = ('standard_icu', 'tailored_icu');
+	for my $db (@dbs)
+	{
+		my $rules = $db eq 'tailored_icu' ? "ICU_RULES '&Z<a'" : '';
+		target("CREATE DATABASE $db TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en' $rules");
+		$sub->safe_psql($db, q{
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+SET pg_ddlsync.require_ready_slot = off;
+CREATE TABLE labels(id int PRIMARY KEY, label text,
+    hit boolean GENERATED ALWAYS AS (label < 'Z') STORED);
+CREATE TABLE fixed_labels(id int PRIMARY KEY, label text COLLATE "C",
+    hit boolean GENERATED ALWAYS AS (label < 'Z') STORED);
+SELECT ddlsync.register_table('labels');
+SELECT ddlsync.register_table('fixed_labels');
+INSERT INTO labels(id, label) VALUES (1, 'a');
+INSERT INTO fixed_labels(id, label) VALUES (1, 'a')});
+	}
+	my $both = sub { my ($sql) = @_; return map { $sub->safe_psql($_, $sql) } @dbs };
+	my @settings = $both->(q{
+SELECT datlocprovider, datlocale, datcollate, datctype, datcollversion
+FROM pg_database WHERE datname = current_database()});
+	is($settings[1], $settings[0], 'LOCALE-07.rules@settings provider, locale and version agree');
+	is_deeply([$both->('SELECT hit FROM labels')], ['t', 'f'],
+		'LOCALE-07.rules@values the database rule reverses the stored comparison');
+	my ($base, $custom) = $both->("\\set table public.labels\n\\i tools/schema.sql");
+	like($custom, qr/collation \\"default\\".*rules\\": \\"&Z<a\\"/,
+		'LOCALE-07.rules@rules the report identifies the custom database rule');
+	isnt($custom, $base, 'LOCALE-07.rules@report the database rule alone changes the report');
+	is_deeply([$both->('SELECT hit FROM fixed_labels')], ['f', 'f'],
+		'LOCALE-07.rules@fixed-values C ordering agrees across databases');
+	my ($left, $right) = $both->("\\set table public.fixed_labels\n\\i tools/schema.sql");
+	is($left, $right, 'LOCALE-07.rules@fixed-report a fixed collation gives matching reports');
+};
+
 $sub->stop;
 $pub->stop;
 done_testing();
