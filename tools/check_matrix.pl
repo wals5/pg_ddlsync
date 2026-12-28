@@ -64,7 +64,20 @@ while (<$matrix>)
 	}
 	else
 	{
-		@keys = split /,\s*/, $cells[0];
+		# Keep this product independent of the loops generating TAP inputs.
+		@keys = ('') if length $cells[0];
+		for my $axis (split /\s*×\s*/, $cells[0], -1)
+		{
+			my @parts = split /,\s*/, $axis, -1;
+			die "Invalid key for $row: $axis\n"
+			  if !@parts || grep { !/^[a-z][a-z0-9-]*$/ } @parts;
+			my @product;
+			for my $prefix (@keys)
+			{
+				push @product, map { length $prefix ? "$prefix-$_" : $_ } @parts;
+			}
+			@keys = @product;
+		}
 	}
 	die "$row: no cases defined\n" unless @keys;
 	for my $key (@keys)

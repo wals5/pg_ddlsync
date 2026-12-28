@@ -106,5 +106,32 @@ check($load, qr/Invalid matrix stage/, 'duplicate grid stages even if one is unu
 	$cases =~ s/live \| undo/live | live/r);
 check($covered, qr/Invalid matrix header/, 'broken header next to another table',
 	$cases . "| ID | Rank | Action | Run | Checks | Expected result |\n$row");
+# Factor expansion and TAP generation must be independent. Omitting a
+# combination from the test must not silently shrink the requirement.
+my $pairs = $cases . <<'GRID';
+| SAMPLE-05 | P0 | Change | check, index × float, array | before, after<br>index-float @unique | Verify the rebuild. |
+GRID
+my $evidence = $load;
+my $i = 8;
+for my $case (qw(check-float check-array index-float index-array))
+{
+	for my $key (qw(before after))
+	{
+		$evidence .= "\nok " . ++$i . " - SAMPLE-05.$case\@$key";
+	}
+}
+check($evidence, qr/Missing observations: SAMPLE-05\.index-float\@unique/,
+	'specific evidence for a generated combination', $pairs);
+$evidence .= "\nok 17 - SAMPLE-05.index-float\@unique";
+check($evidence, undef, 'complete two-factor grid', $pairs);
+check($evidence =~ s/^ok .*index-array.*$//mgr,
+	qr/Missing IDs: SAMPLE-05\.index-array/, 'missing pair', $pairs);
+check($evidence, qr/Duplicate case/, 'overlapping factors',
+	$pairs =~ s/check, index/check, index, index/r);
+check($evidence, qr/Invalid key/, 'empty factor',
+	$pairs =~ s/float, array/float, /r);
+check($evidence, qr/Missing IDs: .*check-float-commit/, 'third dimension',
+	$pairs =~ s/float, array .*?\| Verify/float, array × commit, abort | rows | Verify/r);
+
 chdir $root or die $!;
 done_testing();

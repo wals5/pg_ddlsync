@@ -11,9 +11,9 @@ my $sub = node('sub');
 subscribe($pub, $sub, 'sync');
 $sub->safe_psql('postgres', 'CREATE TABLE public."Line Items"(id int PRIMARY KEY)');
 $pub->safe_psql('postgres', q{
-CREATE TABLE orders (id int PRIMARY KEY, qty int);
+CREATE TABLE orders (id int PRIMARY KEY, qty int, tags text[] DEFAULT '{NULL,"NULL"}');
 SELECT ddlsync.register_table('orders');
-INSERT INTO orders VALUES (1, 8);
+INSERT INTO orders VALUES (1, 8, ARRAY['NULL',NULL]);
 CREATE SCHEMA "Order Details";
 CREATE TABLE "Order Details"."Line Items"(id int PRIMARY KEY, qty int);
 CREATE TABLE public."Line Items"(id int PRIMARY KEY);
@@ -26,7 +26,7 @@ $pub->wait_for_catchup('sync');
 # archive on isolated databases. Each guard alone would reject post-data DDL.
 sub check_guarded_restore
 {
-	my ($db, $cmd) = @_;
+	my ($db, $cmd, $source) = @_;
 	for my $case (
 		['ready', 'require_ready_ddl = on', qr/no ready logical replication slot/],
 		['named', "required_ddl_slots = 'sync'", qr/slot "sync" has no matching stream/])
@@ -47,6 +47,33 @@ WHERE m.relid = 'public.orders'::regclass}), '1|8|PRIMARY KEY (id)',
 		my ($rc, undef, $err) = $db->psql($name, 'ALTER TABLE orders ADD COLUMN note text');
 		isnt($rc, 0, "$id\@rejected a new session still requires a route");
 		like($err, $error, "$id\@diagnostic the original guard is active");
+	}
+
+	# Restore the same archive with the legacy array input setting. The
+	# original restore in postgres provides the default-setting control.
+	$db->safe_psql('postgres', 'CREATE DATABASE legacy_arrays');
+	$db->safe_psql('postgres', 'ALTER DATABASE legacy_arrays SET array_nulls = off');
+	{
+		local $ENV{RESTORED} = $db->connstr('legacy_arrays');
+		$db->command_ok($cmd, 'restore with array_nulls off on the destination');
+	}
+	my $default = q{
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid='orders'::regclass};
+	my $expected = $source->safe_psql('postgres', $default);
+	for my $case (['postgres', 'on'], ['legacy_arrays', 'off'])
+	{
+		my ($name, $setting) = @$case;
+		my $id = "REC-04.array-$setting";
+		is($db->safe_psql($name, 'SHOW array_nulls'), $setting, "$id\@setting a new session keeps the database setting");
+		is($db->safe_psql($name, 'SELECT tags FROM orders WHERE id=1'), q|{"NULL",NULL}|,
+			"$id\@history the old row retains text NULL followed by SQL NULL");
+		is($db->safe_psql($name, $default), $expected,
+			"$id\@default the restored default matches the publisher");
+		is($db->safe_psql($name, q{
+BEGIN;
+INSERT INTO orders(id) VALUES (2) RETURNING tags;
+ROLLBACK}), q|{NULL,"NULL"}|,
+			"$id\@insert a new row gets SQL NULL followed by text NULL");
 	}
 
 	# A conflicting publication fails after table data and constraints.
@@ -92,7 +119,7 @@ DROP TABLE unrelated});
 		$example = $restore;
 	}
 	$db->command_ok($shell->($example), "restore $name without filtering publications");
-	check_guarded_restore($db, $shell->($restore)) unless @options;
+	check_guarded_restore($db, $shell->($restore), $source) unless @options;
 	return $db;
 }
 
@@ -118,7 +145,7 @@ WHERE schemaname = 'ddlsync' OR pubname = 'p_ddl'}),
 my $rows = q{SELECT 'orders', * FROM orders ORDER BY id;
 SELECT 'items', * FROM "Order Details"."Line Items" ORDER BY id;
 SELECT 'other', * FROM public."Line Items" ORDER BY id};
-is($restored->safe_psql('postgres', $rows), "orders|1|8\nitems|1|9",
+is($restored->safe_psql('postgres', $rows), "orders|1|8|{\"NULL\",NULL}\nitems|1|9",
 	'REC-04.ordinary-names@restored business data was restored');
 is($restored->safe_psql('postgres', $rows), $sub->safe_psql('postgres', $rows),
 	'REC-04.ordinary-names@baseline restored rows match the quiescent target');
@@ -151,7 +178,7 @@ is($sub->safe_psql('postgres', q{SELECT * FROM "Order Details"."Line Items" ORDE
 	"1|9\n2|42", 'REC-04.same-name-different-schemas@rows new rows arrive without duplicating old data');
 is($sub->safe_psql('postgres', q{
 SELECT to_regclass('orders_qty') IS NOT NULL;
-SELECT * FROM orders ORDER BY id}), "t\n1|8\n2|41",
+SELECT * FROM orders ORDER BY id}), "t\n1|8|{\"NULL\",NULL}\n2|41|{NULL,\"NULL\"}",
 	'REC-04.ordinary-names@rows the new index and row follow the restored registration');
 
 # Simulate an older dump with business data but no registration rows.
@@ -172,7 +199,7 @@ is($legacy->safe_psql('postgres', $listed), join("\n", sort @inventory),
 	'REC-05.base@inventory rebuild exactly the independent inventory, leaving the namesake unmanaged');
 $legacy->safe_psql('postgres', q{
 ALTER TABLE orders ADD COLUMN note text;
-INSERT INTO orders VALUES (3, 10, 'resumed');
+INSERT INTO orders(id,qty,note) VALUES (3, 10, 'resumed');
 CREATE INDEX recovered_qty ON "Order Details"."Line Items" (qty, id)});
 $legacy->wait_for_catchup('recovered');
 is($sub->safe_psql('postgres', q{

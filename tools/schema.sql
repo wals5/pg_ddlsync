@@ -34,12 +34,14 @@ CROSS JOIN LATERAL (
         SELECT * FROM pg_attribute
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
     ), table_exprs AS (
-        SELECT 'pg_attrdef'::regclass AS classid, oid FROM pg_attrdef WHERE adrelid = c.oid
+        SELECT 'pg_attrdef'::regclass AS classid, oid, adbin::text AS expr
+        FROM pg_attrdef WHERE adrelid = c.oid
         UNION ALL
-        SELECT 'pg_constraint'::regclass, oid FROM pg_constraint
+        SELECT 'pg_constraint'::regclass, oid, conbin::text FROM pg_constraint
         WHERE conrelid = c.oid AND contype = 'c'
         UNION ALL
-        SELECT 'pg_class'::regclass, indexrelid FROM pg_index WHERE indrelid = c.oid
+        SELECT 'pg_class'::regclass, indexrelid, concat(indexprs, indpred)
+        FROM pg_index WHERE indrelid = c.oid
     ), expression_types AS NOT MATERIALIZED (
         -- Follow direct references of table expressions, domain defaults and domain checks.
         SELECT d.classid, d.objid, coalesce(f.prorettype, o.oprresult, d.refobjid) AS typid
@@ -80,16 +82,18 @@ CROSS JOIN LATERAL (
                 AND attnum > 0 AND NOT attisdropped
         ) child(oid)
         WHERE child.oid <> 0
+    ), expressions AS (
+        SELECT * FROM table_exprs
+        UNION ALL
+        SELECT 'pg_constraint'::regclass, oid, conbin::text FROM pg_constraint
+        WHERE contypid IN (SELECT oid FROM types)
+        UNION ALL
+        SELECT 'pg_type'::regclass, oid, typdefaultbin::text FROM pg_type
+        WHERE oid IN (SELECT oid FROM types)
     ), expression_deps AS (
         -- An expression may use a collation absent from all column declarations.
         SELECT DISTINCT d.refclassid, d.refobjid
-        FROM (
-            SELECT classid, oid FROM table_exprs
-            UNION ALL
-            SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE contypid IN (SELECT oid FROM types)
-            UNION ALL
-            SELECT 'pg_type'::regclass, oid FROM types
-        ) src
+        FROM expressions src
         JOIN pg_depend d ON d.classid = src.classid AND d.objid = src.oid
         WHERE d.refclassid IN ('pg_proc'::regclass, 'pg_collation'::regclass, 'pg_operator'::regclass)
     ), operators AS (
@@ -177,6 +181,16 @@ CROSS JOIN LATERAL (
         SELECT attcollation FROM attrs
         UNION ALL
         SELECT refobjid FROM expression_deps WHERE refclassid = 'pg_collation'::regclass
+        UNION ALL
+        -- pg_depend omits the pinned database default. In PostgreSQL 19
+        -- check explicit COLLATE and operators with a noncollatable result.
+        -- Text concatenation can carry the default into a COLLATE "C" comparison.
+        SELECT '"default"'::regcollation::oid FROM expressions
+        WHERE strpos(expr, format(' :collOid %s ', '"default"'::regcollation::oid)) > 0
+           OR strpos(expr, format(' :opcollid 0 :inputcollid %s ', '"default"'::regcollation::oid)) > 0
+        UNION ALL
+        -- PostgreSQL stores a top-level index key COLLATE separately.
+        SELECT unnest(indcollation) FROM pg_index WHERE indrelid = c.oid
         UNION ALL
         SELECT rngcollation FROM pg_range WHERE rngtypid IN (SELECT oid FROM types)
         UNION ALL

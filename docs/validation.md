@@ -20,6 +20,18 @@ make -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 1" \
 
 For the four-node test, search `tmp_check/log/regress_log_001_basic` for `four nodes`. Each entry measures the interval since the previous entry. A new value in the shared dictionary marks each completed group of operations. The cascade entries separate work before the marker from delivery to B, C and, when required, D. They identify the calling line. Intervals of at least one second also appear in CI output. This is a diagnostic threshold only.
 
+## Testing the tests
+
+After the full build and matrix check, run the same mutation checks as CI on Linux.
+
+```sh
+(cd contrib/pg_ddlsync && python3 .github/regress/mutations.py)
+```
+
+The runner copies the temporary PostgreSQL installation and the extension sources into a private directory. Each selected TAP file must pass on the original code. A single edit must then make the named matrix observation fail in a completed test. A missing edit, compilation failure, timeout, missing observation or surviving edit fails the run. The normal test logs remain available.
+
+Add a small edit to `MUTATIONS` for a failure mechanism that could otherwise escape. Choose a check that observes the effect on a user, such as the value of a backfilled row or the binding of an identity sequence. Keep the edit unique and update it when refactoring the corresponding code. This sample measures detection of those particular errors only.
+
 ## Crash recovery
 
 The ten [P0 crash cases](../TEST_MATRIX.md#crash-recovery-on-the-original-nodes) run in the routine suite. To repeat just these cases, run

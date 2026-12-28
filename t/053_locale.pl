@@ -41,7 +41,8 @@ FROM pg_subscription WHERE subname='regional'})
 
 my $us = "ALTER DATABASE postgres SET lc_monetary = 'en_US.UTF-8'";
 my $de = "ALTER DATABASE postgres SET lc_monetary = 'de_DE.UTF-8'";
-my $money = !$pub->psql('postgres', $us) && !$sub->psql('postgres', $de);
+my $english = !$pub->psql('postgres', $us);
+my $money = $english && !$sub->psql('postgres', $de);
 publish("ALTER DATABASE postgres SET IntervalStyle = 'sql_standard'");
 target("ALTER DATABASE postgres SET IntervalStyle = 'iso_8601'");
 my $xml = check_pg_config('#define USE_LIBXML 1');
@@ -254,6 +255,66 @@ INSERT INTO payments VALUES (7)});
 		check_payment($sub, 'regional', $id, "$label-retry");
 		is(target("SELECT id,v::text FROM $table"), '1|<a/><b/>', "$label-rows $table fragment after retry");
 	}
+};
+
+subtest 'LOCALE-06 database collation' => sub {
+	plan skip_all => 'requires en_US.UTF-8' unless $english;
+	# Only the comparison uses a collation. Neither column is collatable.
+	my $setup = q{
+CREATE TABLE ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') COLLATE "default" < (id::text || 'Z')) STORED);
+SELECT ddlsync.register_table('ranks');
+INSERT INTO ranks(id) VALUES (1);
+CREATE TABLE implicit_ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') < (id::text || 'Z')) STORED);
+SELECT ddlsync.register_table('implicit_ranks');
+INSERT INTO implicit_ranks(id) VALUES (1);
+CREATE TABLE quantities(id int PRIMARY KEY CHECK (id > 0));
+SELECT ddlsync.register_table('quantities');
+CREATE TABLE fixed_ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') COLLATE "C" < (id::text || 'Z')) STORED);
+SELECT ddlsync.register_table('fixed_ranks');
+CREATE TABLE rank_keys(id int PRIMARY KEY);
+CREATE INDEX rank_text ON rank_keys ((id::text COLLATE "default"));
+SELECT ddlsync.register_table('rank_keys');
+CREATE TABLE words(id int PRIMARY KEY, label text);
+SELECT ddlsync.register_table('words')};
+	publish("$setup; INSERT INTO payments VALUES (10)");
+	check_payment($sub, 'regional', 10);
+	target("CREATE DATABASE english TEMPLATE template0 LOCALE 'en_US.UTF-8'");
+	$sub->safe_psql('english', q{
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+SET pg_ddlsync.require_ready_slot = off;
+} . $setup);
+	for my $case (['default', 'ranks'], ['implicit', 'implicit_ranks'])
+	{
+		my ($key, $table) = @$case;
+		my $id = "LOCALE-06.$key";
+		my $value = "SELECT hit FROM $table WHERE id=1";
+		is(publish($value), 'f', "$id\@source C sorts Z before a");
+		is(target($value), 'f', "$id\@aligned matching locales store the same result");
+		is($sub->safe_psql('english', $value), 't', "$id\@english English sorts a before Z");
+		my $report = "\\set table public.$table\n\\i tools/schema.sql";
+		my $source = publish($report);
+		my $other = $sub->safe_psql('english', $report);
+		is(target($report), $source, "$id\@match matching locales give identical reports");
+		like($other, qr/collation \\"default\\".*locale\\": \\"en_US/,
+			"$id\@locale the report names the database locale used by the comparison");
+		isnt($other, $source, "$id\@report the generation expression alone exposes the mismatch");
+	}
+	my $control = "\\set table public.words\n\\i tools/schema.sql";
+	isnt($sub->safe_psql('english', $control), publish($control),
+		'LOCALE-06.default@column a text column exposes the locale mismatch');
+	my $integer = "\\set table public.quantities\n\\i tools/schema.sql";
+	is($sub->safe_psql('english', $integer), publish($integer),
+		'LOCALE-06.default@integer integer comparisons are independent of the database locale');
+	my $fixed = "\\set table public.fixed_ranks\n\\i tools/schema.sql";
+	is($sub->safe_psql('english', $fixed), publish($fixed),
+		'LOCALE-06.default@fixed explicit C ordering agrees across database locales');
+	my $index = "\\set table public.rank_keys\n\\i tools/schema.sql";
+	isnt($sub->safe_psql('english', $index), publish($index),
+		'LOCALE-06.default@index the index key alone exposes the mismatch');
 };
 
 $sub->stop;

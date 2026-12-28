@@ -189,6 +189,7 @@ typedef struct RebuildInfo
 {
 	List	   *checks;
 	List	   *indexes;
+	List	   *rules;
 } RebuildInfo;
 
 typedef struct AlterTablePreInfo
@@ -198,7 +199,7 @@ typedef struct AlterTablePreInfo
 	List	   *ident_colnames;
 	List	   *connames;
 	List	   *unvalidated;
-	List	   *implicit_drops;
+	List	   *dropped_cons;
 	RebuildInfo *rebuild;
 } AlterTablePreInfo;
 
@@ -931,7 +932,7 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 }
 
 static bool types_have_references(List *types);
-static bool ordered_values_have_references(List *args);
+static bool values_have_references(List *args);
 
 /* Built-in reg* types have an implicit binary cast to oid. */
 static bool
@@ -986,9 +987,9 @@ is_reference_range(Oid type)
 		types_have_references(list_make1_oid(type));
 }
 
-/* Both operators and direct function calls can order nested values. */
+/* Ordering and hashing nested values can use the numeric OIDs of their fields. */
 static bool
-orders_references(Node *node, Oid fn, List *args)
+uses_reference_oids(Node *node, Oid fn, List *args)
 {
 	ListCell   *lc;
 
@@ -1013,6 +1014,8 @@ orders_references(Node *node, Oid fn, List *args)
 		case F_ARRAY_GT:
 		case F_ARRAY_GE:
 		case F_BTARRAYCMP:
+		case F_HASH_ARRAY:
+		case F_HASH_ARRAY_EXTENDED:
 		case F_WIDTH_BUCKET_ANYCOMPATIBLE_ANYCOMPATIBLEARRAY:
 		case F_ARRAY_LARGER:
 		case F_ARRAY_SMALLER:
@@ -1024,6 +1027,8 @@ orders_references(Node *node, Oid fn, List *args)
 		case F_RECORD_GT:
 		case F_RECORD_GE:
 		case F_BTRECORDCMP:
+		case F_HASH_RECORD:
+		case F_HASH_RECORD_EXTENDED:
 		case F_RECORD_LARGER:
 		case F_RECORD_SMALLER:
 		case F_RECORD_IMAGE_LT:
@@ -1031,7 +1036,7 @@ orders_references(Node *node, Oid fn, List *args)
 		case F_RECORD_IMAGE_GT:
 		case F_RECORD_IMAGE_GE:
 		case F_BTRECORDIMAGECMP:
-			return ordered_values_have_references(args);
+			return values_have_references(args);
 		default:
 			return false;
 	}
@@ -1054,7 +1059,7 @@ contains_local_oid(Node *node, void *context)
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
 	if (IsA(node, MinMaxExpr) &&
-		ordered_values_have_references(castNode(MinMaxExpr, node)->args))
+		values_have_references(castNode(MinMaxExpr, node)->args))
 		return true;
 
 	/* PostgreSQL represents lexicographic ordering separately from OpExpr. */
@@ -1062,8 +1067,8 @@ contains_local_oid(Node *node, void *context)
 	{
 		RowCompareExpr *row = castNode(RowCompareExpr, node);
 
-		if (ordered_values_have_references(row->largs) ||
-			ordered_values_have_references(row->rargs))
+		if (values_have_references(row->largs) ||
+			values_have_references(row->rargs))
 			return true;
 	}
 
@@ -1106,7 +1111,7 @@ contains_local_oid(Node *node, void *context)
 			arg = linitial(args);
 	}
 
-	if (orders_references(node, fn, args))
+	if (uses_reference_oids(node, fn, args))
 		return true;
 	if ((fn == F_OIDEQ || fn == F_OIDNE) && !IsA(node, NullIfExpr))
 	{
@@ -1149,13 +1154,13 @@ contains_local_oid(Node *node, void *context)
 }
 
 /* Use the catalog tree before planning can fold a regclass cast to a number. */
-static bool
-catalog_expr_has_local_oid(SysCacheIdentifier cache, HeapTuple tup, AttrNumber attnum)
+static Node *
+catalog_expr(SysCacheIdentifier cache, HeapTuple tup, AttrNumber attnum)
 {
 	bool		isnull;
 	Datum		value = SysCacheGetAttr(cache, tup, attnum, &isnull);
 
-	return !isnull && contains_local_oid(stringToNode(TextDatumGetCString(value)), NULL);
+	return isnull ? NULL : stringToNode(TextDatumGetCString(value));
 }
 
 static void
@@ -1164,7 +1169,7 @@ check_constraint_expression(HeapTuple tup)
 	Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
 	if (con->contype == CONSTRAINT_CHECK && con->conenforced &&
-		catalog_expr_has_local_oid(CONSTROID, tup, Anum_pg_constraint_conbin))
+		contains_local_oid(catalog_expr(CONSTROID, tup, Anum_pg_constraint_conbin), NULL))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("check constraint \"%s\" depends on a node-local OID",
@@ -1193,8 +1198,8 @@ check_published_index(Oid idxoid, const char *schema, const char *table)
 		ReleaseSysCache(tup);
 		return false;
 	}
-	if (catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indexprs) ||
-		catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indpred))
+	if (contains_local_oid(catalog_expr(INDEXRELID, tup, Anum_pg_index_indexprs), NULL) ||
+		contains_local_oid(catalog_expr(INDEXRELID, tup, Anum_pg_index_indpred), NULL))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("index \"%s\" on table \"%s.%s\" depends on a node-local OID",
@@ -1452,7 +1457,7 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
-/* Only the stored fields participate in a comparison, not domain rules. */
+/* Ordering and hashing use the stored fields of each value. */
 static List *
 queue_type_members(List *types, Form_pg_type type)
 {
@@ -1487,8 +1492,8 @@ types_have_references(List *types)
 		if (oid == RECORDOID || oid == RECORDARRAYOID)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cannot determine the fields of an anonymous record used for ordering"),
-					 errhint("Cast the record to a named composite type or compare individual fields.")));
+					 errmsg("cannot determine the fields of an anonymous record used for ordering or hashing"),
+					 errhint("Cast the record to a named composite type or use individual fields.")));
 		if (is_oid_alias(oid))
 			return true;
 		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
@@ -1503,7 +1508,7 @@ types_have_references(List *types)
 
 /* Polymorphic OUT types are resolved by argument position, before planning. */
 static TupleDesc
-ordered_record_desc(Node *value)
+record_value_desc(Node *value)
 {
 	FuncExpr	call;
 	HeapTuple	proc;
@@ -1526,7 +1531,7 @@ ordered_record_desc(Node *value)
  * function with OUT parameters ask core for the actual result descriptor.
  */
 static List *
-queue_ordered_value(List *types, Node *value)
+queue_value_types(List *types, Node *value)
 {
 	Oid			type = exprType(value);
 	ListCell   *lc;
@@ -1548,8 +1553,8 @@ queue_ordered_value(List *types, Node *value)
 		CaseExpr   *expr = castNode(CaseExpr, value);
 
 		foreach(lc, expr->args)
-			types = queue_ordered_value(types, (Node *) lfirst_node(CaseWhen, lc)->result);
-		return queue_ordered_value(types, (Node *) expr->defresult);
+			types = queue_value_types(types, (Node *) lfirst_node(CaseWhen, lc)->result);
+		return queue_value_types(types, (Node *) expr->defresult);
 	}
 	else
 	{
@@ -1557,7 +1562,7 @@ queue_ordered_value(List *types, Node *value)
 
 		if (IsA(value, Const) && castNode(Const, value)->constisnull)
 			return types;
-		desc = ordered_record_desc(value);
+		desc = record_value_desc(value);
 		if (desc == NULL)
 			return list_append_unique_oid(types, type);	/* unresolved record */
 		types = queue_column_types(types, desc);
@@ -1565,18 +1570,18 @@ queue_ordered_value(List *types, Node *value)
 		return types;
 	}
 	foreach(lc, fields)
-		types = queue_ordered_value(types, lfirst(lc));
+		types = queue_value_types(types, lfirst(lc));
 	return types;
 }
 
 static bool
-ordered_values_have_references(List *args)
+values_have_references(List *args)
 {
 	List	   *types = NIL;
 	ListCell   *lc;
 
 	foreach(lc, args)
-		types = queue_ordered_value(types, lfirst(lc));
+		types = queue_value_types(types, lfirst(lc));
 	return types_have_references(types);
 }
 
@@ -2337,6 +2342,8 @@ capture_constraints(Oid relid, List *cmds, AlterTablePreInfo *info)
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 		AttrNumber	attnum;
 
+		if (cmd->subtype == AT_DropConstraint)
+			info->dropped_cons = lappend(info->dropped_cons, pstrdup(cmd->name));
 		if (cmd->subtype != AT_DropColumn && cmd->subtype != AT_DropNotNull)
 			continue;
 		attnum = SPI_fnumber(info->desc, cmd->name);
@@ -2372,7 +2379,7 @@ capture_constraints(Oid relid, List *cmds, AlterTablePreInfo *info)
 		if (list_member_oid(dropped, con->oid) ||
 			(con->contype == CONSTRAINT_NOTNULL &&
 			 bms_is_member(extractNotNullColumn(tup), drop_not_null)))
-			info->implicit_drops = lappend(info->implicit_drops, name);
+			info->dropped_cons = lappend(info->dropped_cons, name);
 	}
 	end_catalog_scan(scan);
 }
@@ -2564,12 +2571,154 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 }
 
 /*
+ * Core saves dependent rules as SQL before changing the column. Replay
+ * repeats that work under fixed settings. Check only rules actually rebuilt
+ * by core, never change how the migration session parses the user's SQL.
+ */
+typedef struct RebuildRule
+{
+	char	   *name;
+	bool		index;
+	const char *setting;
+	List	   *schemas;
+} RebuildRule;
+
+/* Geometric types also use float8out_internal for their coordinates. */
+static bool
+has_float_output(Oid type)
+{
+	return type == FLOAT4OID || type == FLOAT8OID ||
+		type == POINTOID || type == LSEGOID || type == PATHOID ||
+		type == BOXOID || type == POLYGONOID || type == LINEOID ||
+		type == CIRCLEOID;
+}
+
+/* The operator and its support function can be in different schemas. */
+static Oid
+operator_schema(Oid opno)
+{
+	ObjectAddress address;
+
+	ObjectAddressSet(address, OperatorRelationId, opno);
+	return get_object_namespace(&address);
+}
+
+static bool
+collect_rebuild_context(Node *node, RebuildRule *rule)
+{
+	if (node == NULL)
+		return false;
+	/* Explicit calls retain their position even when implicit casts change. */
+	if (IsA(node, FuncExpr) &&
+		castNode(FuncExpr, node)->funcformat == COERCE_EXPLICIT_CALL)
+		rule->schemas = lappend_oid(rule->schemas,
+									get_func_namespace(castNode(FuncExpr, node)->funcid));
+	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr) || IsA(node, NullIfExpr))
+		rule->schemas = lappend_oid(rule->schemas, operator_schema(((OpExpr *) node)->opno));
+	else if (IsA(node, ScalarArrayOpExpr))
+		rule->schemas = lappend_oid(rule->schemas,
+									operator_schema(castNode(ScalarArrayOpExpr, node)->opno));
+	else if (IsA(node, RowCompareExpr))
+	{
+		foreach_oid(opno, castNode(RowCompareExpr, node)->opnos)
+			rule->schemas = lappend_oid(rule->schemas, operator_schema(opno));
+	}
+	else if (IsA(node, Const) && !castNode(Const, node)->constisnull &&
+		(extra_float_digits <= 0 || !Array_nulls))
+	{
+		List	   *types = list_make1_oid(exprType(node));
+
+		/* A single literal can hold an array or composite of floats. */
+		for (int i = 0; i < list_length(types); i++)
+		{
+			Oid			type = list_nth_oid(types, i);
+			HeapTuple	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
+			Form_pg_type form;
+
+			if (!HeapTupleIsValid(tup))
+				elog(ERROR, "cache lookup failed for type %u", type);
+			form = (Form_pg_type) GETSTRUCT(tup);
+			if (extra_float_digits <= 0 && has_float_output(type))
+				rule->setting = "extra_float_digits";
+			if (!Array_nulls && IsTrueArrayType(form))
+				rule->setting = "array_nulls";
+			types = queue_type_members(types, form);
+			ReleaseSysCache(tup);
+		}
+		list_free(types);
+	}
+	return expression_tree_walker(node, collect_rebuild_context, rule);
+}
+
+static void
+read_rebuild_context(RebuildRule *rule, Oid oid)
+{
+	SysCacheIdentifier cache = rule->index ? INDEXRELID : CONSTROID;
+	HeapTuple	tup = SearchSysCache1(cache, ObjectIdGetDatum(oid));
+
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for rebuilt object %u", oid);
+	if (rule->index)
+	{
+		collect_rebuild_context(catalog_expr(cache, tup, Anum_pg_index_indexprs), rule);
+		collect_rebuild_context(catalog_expr(cache, tup, Anum_pg_index_indpred), rule);
+	}
+	else
+		collect_rebuild_context(catalog_expr(cache, tup, Anum_pg_constraint_conbin), rule);
+	ReleaseSysCache(tup);
+}
+
+static void
+remember_rule(RebuildInfo *before, Oid oid, bool index)
+{
+	RebuildRule *rule = palloc0(sizeof(RebuildRule));
+
+	rule->index = index;
+	read_rebuild_context(rule, oid);
+	if (rule->setting || rule->schemas)
+	{
+		rule->name = index ? get_rel_name(oid) : get_constraint_name(oid);
+		before->rules = lappend(before->rules, rule);
+	}
+}
+
+static void
+check_rebuild_context(RebuildInfo *before, Oid oid, bool index)
+{
+	char	   *name;
+
+	if (before->rules == NIL)
+		return;
+	name = index ? get_rel_name(oid) : get_constraint_name(oid);
+	foreach_ptr(RebuildRule, rule, before->rules)
+	{
+		RebuildRule after = {.index = index};
+
+		if (rule->index != index || strcmp(rule->name, name) != 0)
+			continue;
+		if (rule->setting)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot rebuild \"%s\" with the current %s setting",
+							name, rule->setting),
+					 errhint("Set extra_float_digits to 3 and array_nulls to on, then retry.")));
+		read_rebuild_context(&after, oid);
+		if (!equal(rule->schemas, after.schemas))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot rebuild \"%s\" with a function or operator from a different schema", name),
+					 errhint("Use SET LOCAL search_path = pg_catalog and qualify the table, or recreate the rule explicitly.")));
+		return;
+	}
+}
+
+/*
  * ALTER TYPE and SET EXPRESSION replace dependent CHECKs and indexes.
  * Compare OIDs under AccessExclusiveLock so we also catch whole-row
  * references with no pg_depend entry for the changed column.
  */
 static RebuildInfo *
-capture_rebuild(Oid relid, List *cmds)
+capture_rebuild(Oid relid, List *cmds, AlterTablePreInfo *pre)
 {
 	foreach_node(AlterTableCmd, cmd, cmds)
 	{
@@ -2584,11 +2733,20 @@ capture_rebuild(Oid relid, List *cmds)
 			{
 				Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
-				if (con->contype == CONSTRAINT_CHECK)
-					before->checks = lappend_oid(before->checks, con->oid);
+				if (con->contype != CONSTRAINT_CHECK)
+					continue;
+				before->checks = lappend_oid(before->checks, con->oid);
+				/* A replacement can reuse a dropped constraint's name. */
+				if (pre && !str_list_member(pre->dropped_cons, NameStr(con->conname)))
+					remember_rule(before, con->oid, false);
 			}
 			end_catalog_scan(scan);
 			before->indexes = RelationGetIndexList(rel);
+			if (pre)
+			{
+				foreach_oid(oid, before->indexes)
+					remember_rule(before, oid, true);
+			}
 			table_close(rel, NoLock);
 			return before;
 		}
@@ -2613,6 +2771,7 @@ check_rebuilt_expressions(Oid relid, RebuildInfo *before, bool replay)
 		if (con->contype != CONSTRAINT_CHECK || list_member_oid(before->checks, con->oid))
 			continue;
 		check_constraint_expression(tup);
+		check_rebuild_context(before, con->oid, false);
 		if (replay)
 			types = queue_expression_types(types, ConstraintRelationId, con->oid);
 	}
@@ -2621,8 +2780,11 @@ check_rebuilt_expressions(Oid relid, RebuildInfo *before, bool replay)
 	indexes = list_difference_oid(RelationGetIndexList(rel), before->indexes);
 	foreach_oid(idxoid, indexes)
 	{
-		if (check_published_index(idxoid, get_namespace_name(RelationGetNamespace(rel)),
-								  RelationGetRelationName(rel)) && replay)
+		if (!check_published_index(idxoid, get_namespace_name(RelationGetNamespace(rel)),
+								   RelationGetRelationName(rel)))
+			continue;
+		check_rebuild_context(before, idxoid, true);
+		if (replay)
 			types = queue_expression_types(types, RelationRelationId, idxoid);
 	}
 	table_close(rel, NoLock);
@@ -2925,7 +3087,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			AlterTableStmt *alter = castNode(AlterTableStmt, raw->stmt);
 
 			old_desc = prepare_replay_alter(relid, alter);
-			before = capture_rebuild(relid, alter->cmds);
+			before = capture_rebuild(relid, alter->cmds, NULL);
 		}
 		run_replay_ddl(raw, event->sql);
 		if (old_desc)
@@ -4317,7 +4479,7 @@ capture_alter_pre_info(Oid relid, List *cmds)
 			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
 	}
 	capture_constraints(relid, cmds, info);
-	info->rebuild = capture_rebuild(relid, cmds);
+	info->rebuild = capture_rebuild(relid, cmds, info);
 	table_close(rel, AccessShareLock);
 	return info;
 }
@@ -4461,7 +4623,6 @@ finish_alter_table(DDLCommand *command)
 	Oid			relid = command->relid;
 	Relation	rel = table_open(relid, AccessShareLock);
 	TupleDesc	desc = RelationGetDescr(rel);
-	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *renamed_indexes;
@@ -4496,7 +4657,6 @@ finish_alter_table(DDLCommand *command)
 			has_ri = true;
 		else if (cmd->subtype == AT_DropConstraint)
 		{
-			dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
 			if (str_list_member(pre->connames, cmd->name))
 			{
 				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP CONSTRAINT %s%s RESTRICT",
@@ -4657,7 +4817,7 @@ finish_alter_table(DDLCommand *command)
 		if (str_list_member(attached_cons, name))
 			continue;
 		if (!str_list_member(pre->connames, name) ||
-			str_list_member(dropped_cons, name))
+			str_list_member(pre->dropped_cons, name))
 			sql = format_add_constraint(schema, table, con);
 		else if (con->convalidated && str_list_member(pre->unvalidated, name))
 			sql = psprintf("ALTER TABLE ONLY %s.%s VALIDATE CONSTRAINT %s",
@@ -5730,10 +5890,42 @@ finish_publication(DDLCommand *cmd)
 	check_publication_tables(cmd->publication, cmd->registry);
 }
 
+static bool
+includes_publication_schema(List *objects)
+{
+	foreach_node(PublicationObjSpec, spec, objects)
+	{
+		if (spec->pubobjtype == PUBLICATIONOBJ_TABLES_IN_SCHEMA ||
+			spec->pubobjtype == PUBLICATIONOBJ_TABLES_IN_CUR_SCHEMA)
+			return true;
+	}
+	return false;
+}
+
 static void
 prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
-					List **objects)
+					List **objects, List *options)
 {
+	DefElem    *gencols = find_defelem(options, "publish_generated_columns");
+	bool		stored = gencols && gencols->arg &&
+		pg_strcasecmp(defGetString(gencols), "stored") == 0;
+	bool		lock_registry;
+
+	/*
+	 * Core locks explicit tables. Enabling stored values or adding implicit
+	 * members can bypass those locks. Serialize with registration's
+	 * RowExclusiveLock before core takes any table locks. A schema added
+	 * by ALTER can inherit an option changed during the publication lock wait.
+	 */
+	if (IsA(cmd->stmt, CreatePublicationStmt))
+		lock_registry = stored && (all_tables || includes_publication_schema(*objects));
+	else
+		lock_registry = stored ||
+			(castNode(AlterPublicationStmt, cmd->stmt)->action == AP_AddObjects &&
+			 includes_publication_schema(*objects));
+	if (lock_registry)
+		LockRelationOid(cmd->registry, ShareLock);
+
 	if (all_tables)
 	{
 		append_except_table_if_missing(objects, cmd->channel, DDLSYNC_CHANNEL);
@@ -5894,7 +6086,8 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 			{
 				CreatePublicationStmt *cp = castNode(CreatePublicationStmt, stmt);
 
-				prepare_publication(cmd, cp->pubname, cp->for_all_tables, &cp->pubobjects);
+				prepare_publication(cmd, cp->pubname, cp->for_all_tables,
+									&cp->pubobjects, cp->options);
 				break;
 			}
 		case T_AlterPublicationStmt:
@@ -5907,7 +6100,8 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 							 errmsg("invalid pg_ddlsync channel publication")));
 				if (ap->action == AP_SetObjects || ap->action == AP_DropObjects)
 					remember_publication_routes(cmd, list_make1(ap->pubname));
-				prepare_publication(cmd, ap->pubname, ap->for_all_tables, &ap->pubobjects);
+				prepare_publication(cmd, ap->pubname, ap->for_all_tables,
+									&ap->pubobjects, ap->options);
 				break;
 			}
 		default:
