@@ -265,6 +265,12 @@ CREATE TABLE ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
     ((id::text || 'a') COLLATE "default" < (id::text || 'Z')) STORED);
 SELECT ddlsync.register_table('ranks');
 INSERT INTO ranks(id) VALUES (1);
+CREATE TABLE fixed_ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') COLLATE "C" < (id::text || 'Z')) STORED);
+SELECT ddlsync.register_table('fixed_ranks');
+CREATE TABLE rank_keys(id int PRIMARY KEY);
+CREATE INDEX rank_text ON rank_keys ((id::text COLLATE "default"));
+SELECT ddlsync.register_table('rank_keys');
 CREATE TABLE words(id int PRIMARY KEY, label text);
 SELECT ddlsync.register_table('words')};
 	publish("$setup; INSERT INTO payments VALUES (10)");
@@ -289,6 +295,12 @@ SET pg_ddlsync.require_ready_slot = off;
 	like($other, qr/collation \\"default\\".*locale\\": \\"en_US/,
 		'LOCALE-06.default@locale the report names the database locale used by the comparison');
 	isnt($other, $source, 'LOCALE-06.default@report the generation expression alone exposes the mismatch');
+	my $fixed = "\\set table public.fixed_ranks\n\\i tools/schema.sql";
+	is($sub->safe_psql('english', $fixed), publish($fixed),
+		'LOCALE-06.default@fixed explicit C ordering agrees across database locales');
+	my $index = "\\set table public.rank_keys\n\\i tools/schema.sql";
+	isnt($sub->safe_psql('english', $index), publish($index),
+		'LOCALE-06.default@index the index key alone exposes the mismatch');
 };
 
 $sub->stop;
