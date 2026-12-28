@@ -3204,6 +3204,18 @@ subscription_matches(const ArrayType *array)
 	return false;
 }
 
+/* Core reports the channel INSERT. Identify the business table as well. */
+static void
+apply_error_context(void *arg)
+{
+	const DDLEvent *event = arg;
+
+	if (event->op != DDL_UNSUPPORTED)
+		errcontext("applying pg_ddlsync %s event for table %s",
+				   ddl_operation_names[event->op],
+				   quote_qualified_identifier(event->schema, event->table));
+}
+
 static void
 channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 			   uint32 options, BulkInsertStateData *bistate)
@@ -3256,10 +3268,17 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	nestlevel = push_ddlsync_sql_settings();
 	PG_TRY();
 	{
+		ErrorContextCallback context;
+
+		context.callback = apply_error_context;
+		context.arg = &event;
+		context.previous = error_context_stack;
+		error_context_stack = &context;
 		apply_event(rel, slot, &event, op);
 	}
 	PG_FINALLY();
 	{
+		/* PG_FINALLY has restored the previous error context stack. */
 		AtEOXact_GUC(false, nestlevel);
 	}
 	PG_END_TRY();

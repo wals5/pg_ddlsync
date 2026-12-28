@@ -5,7 +5,8 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe check_payment);
+use PostgreSQL::Test::Utils qw(slurp_file);
+use t::DDLSync qw(node subscribe check_payment wait_payment);
 
 my $pub = node('pub', 'CREATE PUBLICATION p_biz FOR ALL TABLES');
 my $sub = node('sub');
@@ -71,6 +72,47 @@ FROM pg_attribute LEFT JOIN pg_attrdef ON attrelid=adrelid AND attnum=adnum
 WHERE attrelid='$table'::regclass AND attnum>0 ORDER BY attnum};
 	is($b->query_safe($definition, verbose => 0), $a->query_safe($definition, verbose => 0),
 		"$case\@definition");
+}
+
+# Drift on B can cause core to reject an otherwise valid rewrite. Make
+# the final rows violate the local rule even on builds with a core fix.
+for my $kind (qw(check index))
+{
+	my $case = "REC-22.$kind";
+	my $table = "local_$kind";
+	my $create = "CREATE TABLE $table(id int PRIMARY KEY, x numeric, g int GENERATED ALWAYS AS (id) STORED)";
+	my ($extra, $repair) = $kind eq 'check'
+	  ? ("ALTER TABLE $table ADD CONSTRAINT cap CHECK (x < 2)", "ALTER TABLE $table DROP CONSTRAINT cap")
+	  : ("CREATE UNIQUE INDEX by_x ON $table(x)", "DROP INDEX by_x");
+	$b->query_safe("$create; $extra", verbose => 0);
+	++$marker;
+	$a->query_safe(qq{
+$create;
+SELECT ddlsync.register_table('$table');
+INSERT INTO $table VALUES (1,1.5),(2,1.7);
+INSERT INTO payments VALUES ($marker)}, verbose => 0);
+	check_payment($b, 'sales', $marker, "$case\@before");
+	my $offset = -s $sub->logfile;
+	++$marker;
+	$a->query_safe(qq{
+BEGIN;
+ALTER TABLE $table ALTER x TYPE int, ALTER g SET EXPRESSION AS (id*10);
+INSERT INTO $table VALUES (3,4);
+INSERT INTO payments VALUES ($marker);
+COMMIT}, verbose => 0);
+	is(wait_payment($b, 'sales', $marker), 'disabled', "$case\@blocked");
+	like(slurp_file($sub->logfile, $offset),
+		qr/applying pg_ddlsync ddl event for table public\.$table\b/, "$case\@target");
+	my $rows = "SELECT id,x,g,pg_typeof(x) FROM $table ORDER BY id";
+	is($b->query_safe($rows, verbose => 0), "1|1.5|1|numeric\n2|1.7|2|numeric", "$case\@atomic");
+	is($b->query_safe("SELECT count(*) FROM payments WHERE id=$marker", verbose => 0),
+		'0', "$case\@pending");
+	$b->query_safe("SET pg_ddlsync.allow_subscriber_ddl=on; $repair; RESET pg_ddlsync.allow_subscriber_ddl",
+		verbose => 0);
+	$b->query_safe('ALTER SUBSCRIPTION sales ENABLE', verbose => 0);
+	check_payment($b, 'sales', $marker, "$case\@retry");
+	is($b->query_safe($rows, verbose => 0),
+		"1|2|10|integer\n2|2|20|integer\n3|4|30|integer", "$case\@rows");
 }
 $a->quit;
 $b->quit;

@@ -393,6 +393,10 @@ For a populated table blocked on a missing mapping, restore the rows as of the r
 
 A repeated error at the same finish LSN or a subscription disabled on error indicates that replay needs attention. Restore the missing dependency or correct the subscriber to match the schema **before** the failing transaction. The worker retries automatically unless disabled.
 
+For errors during channel apply, look for `applying pg_ddlsync ddl event for table app.orders` in the PostgreSQL error context. The channel operation and qualified business table appear alongside PostgreSQL's original error and replication position.
+
+On PostgreSQL 19.0, combining a type change with `SET EXPRESSION` can raise `cache lookup failed for constraint` or `cache lookup failed for index` when an existing object depends on the column changing type. This also reproduces without the extension. If only the subscriber fails, compare its extra constraints and indexes with the publisher. Reconcile those differences and retry the original transaction. Splitting a pending rewrite can expose intermediate rows to a CHECK or unique index. Verify historical rows and a new write after recovery.
+
 For example, if the publisher adds a column of type `app.item_grade` and the subscriber logs `type "app.item_grade" does not exist`, verify the publisher's enum labels and order. For labels A and B in that order, create the type on the subscriber.
 
 ```sql

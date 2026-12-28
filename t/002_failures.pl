@@ -755,7 +755,7 @@ $node_sub->poll_query_until('postgres',
 
 my $log_contents = slurp_file($node_sub->logfile, $log_offset);
 ok( $log_contents =~
-	  qr/ERROR:  registered table "app\.missing_on_sub" does not exist on subscriber.*\n(?:.*\n)*?.*CONTEXT:.*finished at ([[:xdigit:]]+\/[[:xdigit:]]+)/m,
+	  qr/ERROR:  registered table "app\.missing_on_sub" does not exist on subscriber.*\n(?:.*\n)*?.*CONTEXT:  applying pg_ddlsync register_table event for table app\.missing_on_sub\n\s*processing remote data.*finished at ([[:xdigit:]]+\/[[:xdigit:]]+)/m,
 	'extracted failed transaction finish LSN from subscriber log');
 my $skip_lsn = $1;
 

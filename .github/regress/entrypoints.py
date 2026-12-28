@@ -24,6 +24,7 @@ WITNESS = {
     "migration_xact": "ROUTE-15.named@atomic",
     "migration_subxact": "ROUTE-15.scoped@write",
     "check_ddl_slot_names": "ROUTE-14.duplicate@diagnostic",
+    "apply_error_context": "REC-22.index@target",
     "channel_insert": "CON-12.commit@subscriber",
     "channel_multi_insert": "CHAN-01.copy@error",
     "channel_update": "CHAN-01.update@error",
@@ -33,7 +34,7 @@ WITNESS = {
     "check_inheritance_peers": "BOUND-02.create@error",
     "check_truncate_acl": "TX-06.denied@diagnostic",
     "collect_rebuild_context": "DEP-14.check-float@error",
-    "compare_enum_types": "DEP-03.expression@labels",
+    "compare_enum_types": "DEP-03.expression@retry",
     "contains_local_oid": "REF-12.tuples@error",
     "lock_ddl_heap": "COL-08.live@definition",
     "finish_alter_table": "MIX-24.type-first@rows-c",
@@ -57,7 +58,7 @@ EVENTS = {
     "register_table": "CON-13.move-commit@subscriber",
     "unregister_table": "REG-01.unregister@rows",
     "drop_table": "OBJ-02.live@definition",
-    "check_enums": "DEP-03.alter@rows",
+    "check_enums": "DEP-03.alter@events",
     "ddl": "MIX-24.type-first@rows-c",
 }
 
