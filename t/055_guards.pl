@@ -80,6 +80,14 @@ SELECT ddlsync.register_table('orders');
 });
 $pub->wait_for_catchup('native');
 
+is($pub->safe_psql('postgres', q{
+SELECT am.amname, tam.amname FROM pg_class c
+JOIN pg_am am ON am.oid = c.relam
+JOIN pg_class toast ON toast.oid = c.reltoastrelid
+JOIN pg_am tam ON tam.oid = toast.relam
+WHERE c.oid = 'ddlsync.ddl_channel'::regclass}),
+	'ddlsync_am|heap', 'CHAN-01.indexed@storage channel uses heap for TOAST');
+
 my $events = 'SELECT * FROM ddlsync.ddl_channel ORDER BY event_id';
 my $before = $pub->safe_psql('postgres', $events);
 isnt($before, '', 'registration provides a channel row to update');

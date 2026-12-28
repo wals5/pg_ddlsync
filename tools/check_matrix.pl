@@ -7,7 +7,8 @@ use warnings FATAL => 'all';
 use utf8;
 
 my $logdir = shift // 'tmp_check/log';
-my (%rows, %priority, %seen, %checks);
+my $index = shift;
+my (%rows, %priority, %seen, %checks, %witness);
 my @stages;
 my $header;
 
@@ -144,6 +145,7 @@ for my $file (grep { /^regress_log_\d+/ } readdir $dir)
 			die "$file: multiple observations on one assertion: $label\n" if $named++;
 			die "$file: observation must start its assertion: $label\n" if $-[0];
 			$seen{"$id$check"}++;
+			$witness{"$id$check"} = $file if defined $index;
 		}
 	}
 	close $log;
@@ -168,4 +170,12 @@ print "Missing observations: @missing_checks\n" if @missing_checks;
 print "Duplicate observations: @duplicate\n" if @duplicate;
 print "Unknown IDs: @unknown\n" if @unknown;
 print "Missing IDs: @missing\n" if @missing;
-exit($failed || @unknown || @missing || @duplicate ? 1 : 0);
+exit 1 if $failed || @unknown || @missing || @duplicate;
+
+# The optional index is consumed by the per-script GCC profile check.
+if (defined $index)
+{
+	open my $out, '>', $index or die "$index: $!";
+	print $out "$_\t$witness{$_}\n" for sort keys %witness;
+	close $out or die "$index: $!";
+}
