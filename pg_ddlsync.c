@@ -5856,10 +5856,42 @@ finish_publication(DDLCommand *cmd)
 	check_publication_tables(cmd->publication, cmd->registry);
 }
 
+static bool
+includes_publication_schema(List *objects)
+{
+	foreach_node(PublicationObjSpec, spec, objects)
+	{
+		if (spec->pubobjtype == PUBLICATIONOBJ_TABLES_IN_SCHEMA ||
+			spec->pubobjtype == PUBLICATIONOBJ_TABLES_IN_CUR_SCHEMA)
+			return true;
+	}
+	return false;
+}
+
 static void
 prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
-					List **objects)
+					List **objects, List *options)
 {
+	DefElem    *gencols = find_defelem(options, "publish_generated_columns");
+	bool		stored = gencols && gencols->arg &&
+		pg_strcasecmp(defGetString(gencols), "stored") == 0;
+	bool		lock_registry;
+
+	/*
+	 * Core locks explicit tables. Enabling stored values or adding implicit
+	 * members can bypass those locks. Serialize with registration's
+	 * RowExclusiveLock before core takes any table locks. A schema added
+	 * by ALTER can inherit an option changed during the publication lock wait.
+	 */
+	if (IsA(cmd->stmt, CreatePublicationStmt))
+		lock_registry = stored && (all_tables || includes_publication_schema(*objects));
+	else
+		lock_registry = stored ||
+			(castNode(AlterPublicationStmt, cmd->stmt)->action == AP_AddObjects &&
+			 includes_publication_schema(*objects));
+	if (lock_registry)
+		LockRelationOid(cmd->registry, ShareLock);
+
 	if (all_tables)
 	{
 		append_except_table_if_missing(objects, cmd->channel, DDLSYNC_CHANNEL);
@@ -6020,7 +6052,8 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 			{
 				CreatePublicationStmt *cp = castNode(CreatePublicationStmt, stmt);
 
-				prepare_publication(cmd, cp->pubname, cp->for_all_tables, &cp->pubobjects);
+				prepare_publication(cmd, cp->pubname, cp->for_all_tables,
+									&cp->pubobjects, cp->options);
 				break;
 			}
 		case T_AlterPublicationStmt:
@@ -6033,7 +6066,8 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 							 errmsg("invalid pg_ddlsync channel publication")));
 				if (ap->action == AP_SetObjects || ap->action == AP_DropObjects)
 					remember_publication_routes(cmd, list_make1(ap->pubname));
-				prepare_publication(cmd, ap->pubname, ap->for_all_tables, &ap->pubobjects);
+				prepare_publication(cmd, ap->pubname, ap->for_all_tables,
+									&ap->pubobjects, ap->options);
 				break;
 			}
 		default:
