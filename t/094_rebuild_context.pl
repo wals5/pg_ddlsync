@@ -31,23 +31,45 @@ sub overload
 	target($sql);
 }
 
+# Operators and their implementation functions can live in different schemas.
+for my $type (qw(integer numeric bigint))
+{
+	my $schema = $type eq 'bigint' ? 'public' : 'prod';
+	my $test = $type eq 'bigint' ? '< 10' : '>= 0';
+	overload('prod.op_test', "$type,integer", $test);
+	my $sql = "CREATE OPERATOR $schema.\@\@\@ (LEFTARG=$type, RIGHTARG=integer, FUNCTION=prod.op_test)";
+	source($sql);
+	target($sql);
+}
+
 for my $site (qw(check index partial))
 {
-	for my $kind (qw(float array fallback missing))
+	for my $kind (qw(float point array fallback missing operator any))
 	{
 		my $check = $site eq 'check';
-		my $func = $kind eq 'fallback' || $kind eq 'missing';
-		my $id = ($func ? 'DEP-15' : 'DEP-14') . ".$site-$kind";
+		my $operator = $kind eq 'operator' || $kind eq 'any';
+		my $binding = $operator || $kind eq 'fallback' || $kind eq 'missing';
+		my $id = ($binding ? 'DEP-15' : 'DEP-14') . ".$site-$kind";
 		my $table = "public.test_${site}_$kind";
 		my $rule = "rule_${site}_$kind";
 		my $name = "accept_${site}_$kind";
 		my ($expr, $setting, $reason);
-		if ($func)
+		if ($operator)
+		{
+			$expr = q{v OPERATOR(prod.@@@) } . ($kind eq 'any' ? 'ANY (ARRAY[0])' : '0');
+			($setting, $reason) = ('search_path=prod,public', qr/operator.*schema/is);
+		}
+		elsif ($binding)
 		{
 			overload("prod.$name", 'integer', '>= 0');
 			overload("public.$name", 'bigint', '< 10');
 			overload("prod.$name", 'numeric', '>= 0') if $kind eq 'fallback';
 			($expr, $setting, $reason) = ("prod.$name(v)", 'search_path=prod,public', qr/function.*schema/is);
+		}
+		elsif ($kind eq 'point')
+		{
+			($expr, $setting, $reason) =
+				(q{v <= ('(0.9999999999999999,0)'::point)[0]}, 'extra_float_digits=0', qr/extra_float_digits/);
 		}
 		elsif ($kind eq 'float')
 		{
@@ -91,19 +113,21 @@ INSERT INTO $table VALUES (1,0,7,11)}, "$id\@setup");
 SET array_nulls=on; $change}, "$id\@retry");
 		my $definition = $check ? "SELECT pg_get_constraintdef(($oid))" : "SELECT pg_get_indexdef(($oid))";
 		is(target($definition), source($definition), "$id\@object");
-		if ($func)
+		if ($binding)
 		{
 			my $catalog = $check ? 'pg_constraint' : 'pg_class';
-			my $dep = qq{SELECT refobjid::regprocedure FROM pg_depend
-WHERE classid='$catalog'::regclass AND objid=($oid) AND refclassid='pg_proc'::regclass};
-			my $type = $kind eq 'fallback' ? 'numeric' : 'bigint';
-			is(source($dep), "prod.$name($type)", "$id\@dependency-pub");
-			is(target($dep), "prod.$name($type)", "$id\@dependency-sub");
+			my ($cast, $class, $expected) = $operator
+			  ? ('regoperator', 'pg_operator', 'prod.@@@(numeric,integer)')
+			  : ('regprocedure', 'pg_proc', "prod.$name(" . ($kind eq 'fallback' ? 'numeric' : 'bigint') . ')');
+			my $dep = qq{SELECT refobjid::$cast FROM pg_depend
+WHERE classid='$catalog'::regclass AND objid=($oid) AND refclassid='$class'::regclass};
+			is(source($dep), $expected, "$id\@dependency-pub");
+			is(target($dep), $expected, "$id\@dependency-sub");
 		}
 
 		# The existing row satisfies the rule. The boundary row must fail
 		# the CHECK, produce a distinct index key or miss the predicate.
-		my $v = $func ? -1 : 1;
+		my $v = $binding ? -1 : 1;
 		my $insert = "INSERT INTO $table VALUES (2,$v,7,3000000000)";
 		for my $node ($pub, $sub)
 		{
