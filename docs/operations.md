@@ -314,23 +314,26 @@ A corrected default changes future inserts. Check for earlier backfill differenc
 
 A full `pg_dump` includes registered tables by qualified name and preserves registration timestamps. PostgreSQL resolves the names to the new local OIDs. The dump omits historical channel rows. Restoring creates a new origin ID. The extension accepts the two redundant declarations of the insert-only `p_ddl` channel emitted by `pg_dump`.
 
-For a planned cutover, pause DDL and writes on the old publisher, let the subscriber catch up and keep the old writer fenced. Install and preload the matching build on the destination and provision the required roles. Set `RESTORED` to a superuser connection to an **empty, isolated database** with no application clients, subscriptions or outgoing streams. Use a connection string without an `options` parameter so libpq reads `PGOPTIONS`. Leave extension creation to the dump.
+For a planned cutover, pause DDL and writes on the old publisher, let the subscriber catch up and keep the old writer fenced. Install and preload the matching build on the destination and provision the required roles. Set `RESTORED` to a superuser connection to an **empty, isolated database** with no application clients, subscriptions or outgoing streams. Use connection strings without an `options` parameter for both `PUBLISHER` and `RESTORED` so libpq reads `PGOPTIONS`. Leave extension creation to the dump.
 
 Logical slots do not move with a dump. Once registrations load, either [readiness setting](#publisher-promotion) can block later steps such as adding primary keys. On this isolated target only, override both settings for the `pg_restore` session. Keep the server and migration settings in place. Do not export these overrides or use them for live migrations.
 
-Set `array_nulls=on` for the same restore session. With it off, PostgreSQL can silently read `{NULL,"NULL"}` as two text values in both table data and column defaults. The restore must preserve the first element as SQL NULL and the second as the string `NULL`.
+Set `lc_monetary=C` for **both** `pg_dump` and `pg_restore`. The archive contains formatted `money` values in rows and defaults. If the two sessions use different formats, the restore can interpret a decimal comma as a thousands separator and turn 12.34 into 1234.00 without an error. For an existing archive, use the monetary format that wrote it. Keep the usual monetary settings aligned for applications and text replication.
+
+Set `array_nulls=on` for the restore session. With it off, PostgreSQL can silently read `{NULL,"NULL"}` as two text values in both table data and column defaults. The restore must preserve the first element as SQL NULL and the second as the string `NULL`.
 
 ```sh
-pg_dump -Fc -d "$PUBLISHER" -f publisher.dump &&
-PGOPTIONS='-c array_nulls=on -c pg_ddlsync.require_ready_ddl=off -c pg_ddlsync.required_ddl_slots=' \
+PGOPTIONS='-c lc_monetary=C' pg_dump -Fc -d "$PUBLISHER" -f publisher.dump &&
+PGOPTIONS='-c lc_monetary=C -c array_nulls=on -c pg_ddlsync.require_ready_ddl=off -c pg_ddlsync.required_ddl_slots=' \
   pg_restore --single-transaction --exit-on-error -d "$RESTORED" publisher.dump
 ```
 
 Stop on any error. A restore error rolls back the transaction. Correct the cause and retry only on an empty target. If an earlier attempt ran without `--single-transaction`, it may have left registrations and rows without keys. Recreate the isolated target database before retrying in that case or if the outcome is uncertain.
 
-After success, use a fresh connection. Confirm that `array_nulls` has its usual value and both readiness settings match the migration policy. Compare registrations and timestamps with the old publisher and expect an empty channel.
+After success, use a fresh connection. Confirm that `lc_monetary` and `array_nulls` have their usual values and both readiness settings match the migration policy. Compare registrations and timestamps with the old publisher and expect an empty channel.
 
 ```sql
+SHOW lc_monetary;
 SHOW array_nulls;
 SHOW pg_ddlsync.require_ready_ddl;
 SHOW pg_ddlsync.required_ddl_slots;
