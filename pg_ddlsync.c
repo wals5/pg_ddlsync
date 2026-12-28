@@ -189,6 +189,7 @@ typedef struct RebuildInfo
 {
 	List	   *checks;
 	List	   *indexes;
+	List	   *rules;
 } RebuildInfo;
 
 typedef struct AlterTablePreInfo
@@ -1149,13 +1150,13 @@ contains_local_oid(Node *node, void *context)
 }
 
 /* Use the catalog tree before planning can fold a regclass cast to a number. */
-static bool
-catalog_expr_has_local_oid(SysCacheIdentifier cache, HeapTuple tup, AttrNumber attnum)
+static Node *
+catalog_expr(SysCacheIdentifier cache, HeapTuple tup, AttrNumber attnum)
 {
 	bool		isnull;
 	Datum		value = SysCacheGetAttr(cache, tup, attnum, &isnull);
 
-	return !isnull && contains_local_oid(stringToNode(TextDatumGetCString(value)), NULL);
+	return isnull ? NULL : stringToNode(TextDatumGetCString(value));
 }
 
 static void
@@ -1164,7 +1165,7 @@ check_constraint_expression(HeapTuple tup)
 	Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
 	if (con->contype == CONSTRAINT_CHECK && con->conenforced &&
-		catalog_expr_has_local_oid(CONSTROID, tup, Anum_pg_constraint_conbin))
+		contains_local_oid(catalog_expr(CONSTROID, tup, Anum_pg_constraint_conbin), NULL))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("check constraint \"%s\" depends on a node-local OID",
@@ -1193,8 +1194,8 @@ check_published_index(Oid idxoid, const char *schema, const char *table)
 		ReleaseSysCache(tup);
 		return false;
 	}
-	if (catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indexprs) ||
-		catalog_expr_has_local_oid(INDEXRELID, tup, Anum_pg_index_indpred))
+	if (contains_local_oid(catalog_expr(INDEXRELID, tup, Anum_pg_index_indexprs), NULL) ||
+		contains_local_oid(catalog_expr(INDEXRELID, tup, Anum_pg_index_indpred), NULL))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("index \"%s\" on table \"%s.%s\" depends on a node-local OID",
@@ -2564,12 +2565,109 @@ prepare_replay_alter(Oid relid, AlterTableStmt *alter)
 }
 
 /*
+ * Core saves dependent rules as SQL before changing the column. Replay
+ * repeats that work under fixed settings. Check only rules actually rebuilt
+ * by core, never change how the migration session parses the user's SQL.
+ */
+typedef struct RebuildRule
+{
+	char	   *name;
+	bool		index;
+	const char *setting;
+} RebuildRule;
+
+static bool
+collect_rebuild_context(Node *node, RebuildRule *rule)
+{
+	if (node == NULL)
+		return false;
+	if (IsA(node, Const) && !castNode(Const, node)->constisnull &&
+		(extra_float_digits <= 0 || !Array_nulls))
+	{
+		List	   *types = list_make1_oid(exprType(node));
+
+		/* A single literal can hold an array or composite of floats. */
+		for (int i = 0; i < list_length(types); i++)
+		{
+			Oid			type = list_nth_oid(types, i);
+			HeapTuple	tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(type));
+			Form_pg_type form;
+
+			if (!HeapTupleIsValid(tup))
+				elog(ERROR, "cache lookup failed for type %u", type);
+			form = (Form_pg_type) GETSTRUCT(tup);
+			if (extra_float_digits <= 0 && (type == FLOAT4OID || type == FLOAT8OID))
+				rule->setting = "extra_float_digits";
+			if (!Array_nulls && IsTrueArrayType(form))
+				rule->setting = "array_nulls";
+			types = queue_type_members(types, form);
+			ReleaseSysCache(tup);
+		}
+		list_free(types);
+	}
+	return expression_tree_walker(node, collect_rebuild_context, rule);
+}
+
+static void
+read_rebuild_context(RebuildRule *rule, Oid oid)
+{
+	SysCacheIdentifier cache = rule->index ? INDEXRELID : CONSTROID;
+	HeapTuple	tup = SearchSysCache1(cache, ObjectIdGetDatum(oid));
+
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for rebuilt object %u", oid);
+	if (rule->index)
+	{
+		collect_rebuild_context(catalog_expr(cache, tup, Anum_pg_index_indexprs), rule);
+		collect_rebuild_context(catalog_expr(cache, tup, Anum_pg_index_indpred), rule);
+	}
+	else
+		collect_rebuild_context(catalog_expr(cache, tup, Anum_pg_constraint_conbin), rule);
+	ReleaseSysCache(tup);
+}
+
+static void
+remember_rule(RebuildInfo *before, Oid oid, bool index)
+{
+	RebuildRule *rule = palloc0(sizeof(RebuildRule));
+
+	rule->index = index;
+	read_rebuild_context(rule, oid);
+	if (rule->setting)
+	{
+		rule->name = index ? get_rel_name(oid) : get_constraint_name(oid);
+		before->rules = lappend(before->rules, rule);
+	}
+}
+
+static void
+check_rebuild_context(RebuildInfo *before, Oid oid, bool index)
+{
+	char	   *name;
+
+	if (before->rules == NIL)
+		return;
+	name = index ? get_rel_name(oid) : get_constraint_name(oid);
+	foreach_ptr(RebuildRule, rule, before->rules)
+	{
+		if (rule->index != index || strcmp(rule->name, name) != 0)
+			continue;
+		if (rule->setting)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot rebuild \"%s\" with the current %s setting",
+							name, rule->setting),
+					 errhint("Set extra_float_digits to 3 and array_nulls to on, then retry.")));
+	}
+}
+
+/*
  * ALTER TYPE and SET EXPRESSION replace dependent CHECKs and indexes.
  * Compare OIDs under AccessExclusiveLock so we also catch whole-row
  * references with no pg_depend entry for the changed column.
  */
 static RebuildInfo *
-capture_rebuild(Oid relid, List *cmds)
+capture_rebuild(Oid relid, List *cmds, bool replay)
 {
 	foreach_node(AlterTableCmd, cmd, cmds)
 	{
@@ -2589,6 +2687,13 @@ capture_rebuild(Oid relid, List *cmds)
 			}
 			end_catalog_scan(scan);
 			before->indexes = RelationGetIndexList(rel);
+			if (!replay && (extra_float_digits <= 0 || !Array_nulls))
+			{
+				foreach_oid(oid, before->checks)
+					remember_rule(before, oid, false);
+				foreach_oid(oid, before->indexes)
+					remember_rule(before, oid, true);
+			}
 			table_close(rel, NoLock);
 			return before;
 		}
@@ -2613,6 +2718,7 @@ check_rebuilt_expressions(Oid relid, RebuildInfo *before, bool replay)
 		if (con->contype != CONSTRAINT_CHECK || list_member_oid(before->checks, con->oid))
 			continue;
 		check_constraint_expression(tup);
+		check_rebuild_context(before, con->oid, false);
 		if (replay)
 			types = queue_expression_types(types, ConstraintRelationId, con->oid);
 	}
@@ -2621,6 +2727,7 @@ check_rebuilt_expressions(Oid relid, RebuildInfo *before, bool replay)
 	indexes = list_difference_oid(RelationGetIndexList(rel), before->indexes);
 	foreach_oid(idxoid, indexes)
 	{
+		check_rebuild_context(before, idxoid, true);
 		if (check_published_index(idxoid, get_namespace_name(RelationGetNamespace(rel)),
 								  RelationGetRelationName(rel)) && replay)
 			types = queue_expression_types(types, RelationRelationId, idxoid);
@@ -2925,7 +3032,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			AlterTableStmt *alter = castNode(AlterTableStmt, raw->stmt);
 
 			old_desc = prepare_replay_alter(relid, alter);
-			before = capture_rebuild(relid, alter->cmds);
+			before = capture_rebuild(relid, alter->cmds, true);
 		}
 		run_replay_ddl(raw, event->sql);
 		if (old_desc)
@@ -4317,7 +4424,7 @@ capture_alter_pre_info(Oid relid, List *cmds)
 			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
 	}
 	capture_constraints(relid, cmds, info);
-	info->rebuild = capture_rebuild(relid, cmds);
+	info->rebuild = capture_rebuild(relid, cmds, false);
 	table_close(rel, AccessShareLock);
 	return info;
 }
