@@ -373,6 +373,17 @@ check_schema_allowed(const char *schema)
 						schema ? schema : "")));
 }
 
+/* Resolve the name again if a concurrent schema rename finishes while waiting. */
+static Oid
+lock_schema_by_name(const char *name, LOCKMODE mode, bool missing_ok)
+{
+	ObjectAddress addr = get_object_address(OBJECT_SCHEMA,
+											(Node *) makeString(pstrdup(name)),
+											NULL, mode, missing_ok);
+
+	return addr.objectId;
+}
+
 static List *
 relation_all_puboids(Oid relid)
 {
@@ -2991,7 +3002,8 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		bootstrap_sql = parse_register_payload(event->sql, &pub_is_empty, &col_sig);
 
-		nspoid = get_namespace_oid(event->schema, true);
+		/* Even an existing, unmapped table needs a stable schema name. */
+		nspoid = lock_schema_by_name(event->schema, AccessShareLock, true);
 		relid = OidIsValid(nspoid)
 			? get_relname_relid(event->table, nspoid) : InvalidOid;
 
@@ -3693,7 +3705,26 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				 errmsg("cannot call %s on a subscriber database", fnname)));
 
 	LockRelationOid(registry, RowExclusiveLock);
-	rel = table_open(relid, AccessExclusiveLock);
+
+	/*
+	 * RENAME SCHEMA locks the namespace, not its tables. Lock it before
+	 * the table, as in DROP SCHEMA, and retry if SET SCHEMA moved the
+	 * table during the wait. Keep both locks through registration commit.
+	 */
+	for (;;)
+	{
+		Oid			nspoid = get_rel_namespace(relid);
+
+		if (OidIsValid(nspoid))
+			LockDatabaseObject(NamespaceRelationId, nspoid, 0, AccessShareLock);
+		rel = table_open(relid, AccessExclusiveLock);
+		if (RelationGetNamespace(rel) == nspoid)
+			break;
+
+		table_close(rel, AccessExclusiveLock);
+		if (OidIsValid(nspoid))
+			UnlockDatabaseObject(NamespaceRelationId, nspoid, 0, AccessShareLock);
+	}
 
 	if (relid == *channel_out || relid == registry)
 		ereport(ERROR,
@@ -5552,13 +5583,15 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 
 	if (r->renameType == OBJECT_SCHEMA)
 	{
-		Oid			nspoid = get_namespace_oid(r->subname, true);
+		Oid			nspoid;
 		Oid			hit;
 
 		if (strcmp(r->subname, DDLSYNC_SCHEMA) == 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot rename schema \"%s\"", DDLSYNC_SCHEMA)));
+		/* Take RenameSchema's lock before scanning for new registrations. */
+		nspoid = lock_schema_by_name(r->subname, AccessExclusiveLock, false);
 		hit = find_managed_rel_in_schema(read_managed_relids(cmd->registry), nspoid);
 		if (OidIsValid(hit) && !subscriber_override(cmd, hit))
 			ereport_unsupported_managed_ddl(hit);
