@@ -4646,6 +4646,19 @@ check_column_rewrites(Relation rel, TupleDesc old_desc)
 }
 
 static void
+begin_alter_action(StringInfo sql, const char *schema, const char *table)
+{
+	if (sql->data)
+		appendStringInfoString(sql, ", ");
+	else
+	{
+		initStringInfo(sql);
+		appendStringInfo(sql, "ALTER TABLE ONLY %s.%s ",
+						 quote_identifier(schema), quote_identifier(table));
+	}
+}
+
+static void
 finish_alter_table(DDLCommand *command)
 {
 	AlterTableStmt *alter = castNode(AlterTableStmt, command->stmt);
@@ -4656,6 +4669,7 @@ finish_alter_table(DDLCommand *command)
 	Relation	rel = table_open(relid, AccessShareLock);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_defaults = NIL;
+	List	   *column_cmds = NIL;
 	List	   *attached_cons = NIL;
 	List	   *renamed_indexes;
 	List	   *remaining = NIL;
@@ -4754,14 +4768,7 @@ finish_alter_table(DDLCommand *command)
 			if (!AttributeNumberIsValid(attnum))
 				elog(ERROR, "altered column \"%s\" not found", cmd->name);
 
-			if (sql->data == NULL)
-			{
-				initStringInfo(sql);
-				appendStringInfo(sql, "ALTER TABLE ONLY %s.%s ",
-								 quote_identifier(schema), quote_identifier(table));
-			}
-			else
-				appendStringInfoString(sql, ", ");
+			begin_alter_action(sql, schema, table);
 			appendStringInfo(sql, "ALTER COLUMN %s ", quote_identifier(cmd->name));
 			if (cmd->subtype == AT_AlterColumnType)
 				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
@@ -4772,12 +4779,11 @@ finish_alter_table(DDLCommand *command)
 	}
 
 	/*
-	 * PostgreSQL rebuilds shared constraints after all type changes
-	 * and resolves new generated columns against the resulting types.
+	 * Core adds columns before validating a type rewrite. A whole-row
+	 * CHECK can need their backfilled values, so include all additions
+	 * in the same ALTER as the type changes. Without a type change keep
+	 * the separate ADD COLUMN events and their default resets in order.
 	 */
-	if (type_sql.data)
-		emit_command(command, DDL_EXEC, type_sql.data);
-
 	foreach(lc, alter->cmds)
 	{
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
@@ -4787,7 +4793,8 @@ finish_alter_table(DDLCommand *command)
 			const char *cname = castNode(ColumnDef, cmd->def)->colname;
 			AttrNumber	attnum;
 			Form_pg_attribute att;
-			StringInfoData sql;
+			StringInfoData add_sql = {0};
+			StringInfo	sql = type_sql.data ? &type_sql : &add_sql;
 			bool		inherited;
 
 			if (SPI_fnumber(pre->desc, cname) > 0)
@@ -4798,11 +4805,9 @@ finish_alter_table(DDLCommand *command)
 				elog(ERROR, "newly added column \"%s\" not found", cname);
 			att = TupleDescAttr(desc, attnum - 1);
 
-			initStringInfo(&sql);
-			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
-							 quote_identifier(schema),
-							 quote_identifier(table));
-			format_column_def(rel, att, &sql, renamed_indexes);
+			begin_alter_action(sql, schema, table);
+			appendStringInfoString(sql, "ADD COLUMN ");
+			format_column_def(rel, att, sql, renamed_indexes);
 
 			/*
 			 * Use the publisher's inherited default (including NULL) for
@@ -4815,16 +4820,21 @@ finish_alter_table(DDLCommand *command)
 				Node	   *expr = get_typdefault(att->atttypid);
 
 				check_early_index_refs(expr, renamed_indexes);
-				appendStringInfo(&sql, " DEFAULT %s",
+				appendStringInfo(sql, " DEFAULT %s",
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
 			}
 			check_enums = true;
-			emit_command(command, DDL_EXEC, sql.data);
+			if (!type_sql.data)
+				column_cmds = lappend(column_cmds, sql->data);
 			if (inherited)
-				emit_command(command, DDL_EXEC,
-						   format_default_change(schema, table, cname, NULL));
+				column_cmds = lappend(column_cmds, format_default_change(schema, table, cname, NULL));
 		}
 	}
+
+	if (type_sql.data)
+		emit_command(command, DDL_EXEC, type_sql.data);
+	foreach_ptr(char, sql, column_cmds)
+		emit_command(command, DDL_EXEC, sql);
 
 	/* A shared CHECK must see all replacement expressions in one rewrite. */
 	if (expr_sql.data)
