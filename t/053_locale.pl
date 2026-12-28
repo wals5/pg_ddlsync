@@ -365,13 +365,16 @@ subtest 'LOCALE-07 database ICU rules' => sub {
 CREATE EXTENSION pg_ddlsync;
 CREATE PUBLICATION p_biz FOR ALL TABLES;
 SET pg_ddlsync.require_ready_slot = off;
-CREATE TABLE labels(id int PRIMARY KEY, label text,
-    hit boolean GENERATED ALWAYS AS (label < 'Z') STORED);
+CREATE TABLE labels(id int PRIMARY KEY, label text);
+CREATE TABLE ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') < (id::text || 'Z')) STORED);
 CREATE TABLE fixed_labels(id int PRIMARY KEY, label text COLLATE "C",
     hit boolean GENERATED ALWAYS AS (label < 'Z') STORED);
 SELECT ddlsync.register_table('labels');
+SELECT ddlsync.register_table('ranks');
 SELECT ddlsync.register_table('fixed_labels');
 INSERT INTO labels(id, label) VALUES (1, 'a');
+INSERT INTO ranks(id) VALUES (1);
 INSERT INTO fixed_labels(id, label) VALUES (1, 'a')});
 	}
 	my $both = sub { my ($sql) = @_; return map { $sub->safe_psql($_, $sql) } @dbs };
@@ -379,12 +382,19 @@ INSERT INTO fixed_labels(id, label) VALUES (1, 'a')});
 SELECT datlocprovider, datlocale, datcollate, datctype, datcollversion
 FROM pg_database WHERE datname = current_database()});
 	is($settings[1], $settings[0], 'LOCALE-07.rules@settings provider, locale and version agree');
-	is_deeply([$both->('SELECT hit FROM labels')], ['t', 'f'],
-		'LOCALE-07.rules@values the database rule reverses the stored comparison');
-	my ($base, $custom) = $both->("\\set table public.labels\n\\i tools/schema.sql");
-	like($custom, qr/collation \\"default\\".*rules\\": \\"&Z<a\\"/,
-		'LOCALE-07.rules@rules the report identifies the custom database rule');
-	isnt($custom, $base, 'LOCALE-07.rules@report the database rule alone changes the report');
+	# Keep the column and expression on separate tables so neither can
+	# supply the other's database collation to the schema report.
+	for my $case (['rules', 'labels', q{label < 'Z'}], ['expression', 'ranks', 'hit'])
+	{
+		my ($key, $table, $comparison) = @$case;
+		my $id = "LOCALE-07.$key";
+		is_deeply([$both->("SELECT $comparison FROM $table")], ['t', 'f'],
+			"$id\@values the database rule reverses the comparison");
+		my ($base, $custom) = $both->("\\set table public.$table\n\\i tools/schema.sql");
+		like($custom, qr/collation \\"default\\".*rules\\": \\"&Z<a\\"/,
+			"$id\@rules the report identifies the custom database rule");
+		isnt($custom, $base, "$id\@report the database rule alone changes the report");
+	}
 	is_deeply([$both->('SELECT hit FROM fixed_labels')], ['f', 'f'],
 		'LOCALE-07.rules@fixed-values C ordering agrees across databases');
 	my ($left, $right) = $both->("\\set table public.fixed_labels\n\\i tools/schema.sql");
