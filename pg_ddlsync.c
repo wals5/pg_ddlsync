@@ -2574,6 +2574,7 @@ typedef struct RebuildRule
 	char	   *name;
 	bool		index;
 	const char *setting;
+	List	   *schemas;
 } RebuildRule;
 
 static bool
@@ -2581,6 +2582,11 @@ collect_rebuild_context(Node *node, RebuildRule *rule)
 {
 	if (node == NULL)
 		return false;
+	/* Explicit calls retain their position even when implicit casts change. */
+	if (IsA(node, FuncExpr) &&
+		castNode(FuncExpr, node)->funcformat == COERCE_EXPLICIT_CALL)
+		rule->schemas = lappend_oid(rule->schemas,
+									get_func_namespace(castNode(FuncExpr, node)->funcid));
 	if (IsA(node, Const) && !castNode(Const, node)->constisnull &&
 		(extra_float_digits <= 0 || !Array_nulls))
 	{
@@ -2633,7 +2639,7 @@ remember_rule(RebuildInfo *before, Oid oid, bool index)
 
 	rule->index = index;
 	read_rebuild_context(rule, oid);
-	if (rule->setting)
+	if (rule->setting || rule->schemas)
 	{
 		rule->name = index ? get_rel_name(oid) : get_constraint_name(oid);
 		before->rules = lappend(before->rules, rule);
@@ -2650,6 +2656,8 @@ check_rebuild_context(RebuildInfo *before, Oid oid, bool index)
 	name = index ? get_rel_name(oid) : get_constraint_name(oid);
 	foreach_ptr(RebuildRule, rule, before->rules)
 	{
+		RebuildRule after = {.index = index};
+
 		if (rule->index != index || strcmp(rule->name, name) != 0)
 			continue;
 		if (rule->setting)
@@ -2658,6 +2666,13 @@ check_rebuild_context(RebuildInfo *before, Oid oid, bool index)
 					 errmsg("cannot rebuild \"%s\" with the current %s setting",
 							name, rule->setting),
 					 errhint("Set extra_float_digits to 3 and array_nulls to on, then retry.")));
+		read_rebuild_context(&after, oid);
+		if (!equal(rule->schemas, after.schemas))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot rebuild \"%s\" with a function from a different schema", name),
+					 errhint("Use SET LOCAL search_path = pg_catalog and qualify the table, or recreate the rule explicitly.")));
+		return;
 	}
 }
 
@@ -2687,7 +2702,7 @@ capture_rebuild(Oid relid, List *cmds, bool replay)
 			}
 			end_catalog_scan(scan);
 			before->indexes = RelationGetIndexList(rel);
-			if (!replay && (extra_float_digits <= 0 || !Array_nulls))
+			if (!replay)
 			{
 				foreach_oid(oid, before->checks)
 					remember_rule(before, oid, false);
