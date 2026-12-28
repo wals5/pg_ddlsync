@@ -1,5 +1,6 @@
 """Compare upstream table DDL syntax with the SQL exercised by make check."""
 
+from itertools import permutations, product
 import os
 import re
 import subprocess
@@ -103,10 +104,60 @@ def collect(files, parsed, builtins, names):
             if len(order) > 1:
                 shapes["combined"].setdefault(tuple(sorted(set(order))), source)
                 shapes["ordered"].setdefault(tuple(order), source)
+                if source == "099_rewrite_orders_pub.log":
+                    probe = re.match(r"ALTER TABLE rw_([a-z_]+) ", query)
+                    if probe:
+                        shapes["rewrite"][probe[1]] = tuple(order)
                 if order != variants:
                     shapes["variant_order"].setdefault(tuple(variants), source)
     print(f"  {len(files)} distinct candidate statements, {skipped} unparseable")
     return shapes
+
+
+def rewrite_actions(src, plugin):
+    """Find raw ALTER actions whose core preparation or execution can request a rewrite."""
+    core = (src / "backend/commands/tablecmds.c").read_text()
+    grammar = (src / "backend/parser/gram.y").read_text()
+    raw = set(re.findall(r"->subtype\s*=\s*(AT_\w+)", grammar))
+    functions = dict(re.findall(r"^(\w+)(\([^;]*?\n\{.*?^\})", core, re.M | re.S))
+    writers = {name for name, body in functions.items() if re.search(r"->rewrite\s*\|=", body)}
+    actions = set()
+    found = set()
+    for dispatch in ("ATPrepCmd", "ATExecCmd"):
+        for group in functions[dispatch].split("break;"):
+            calls = writers.intersection(re.findall(r"\b(\w+)\(", group))
+            if calls:
+                found.update(calls)
+                actions.update(raw.intersection(re.findall(r"case (AT_\w+):", group)))
+    if found != writers or not actions:
+        raise RuntimeError(f"review core rewrite dispatch, unclassified writers {writers - found}")
+
+    # Fail if a new producer appears, including a local or rejected action.
+    local_or_rejected = {"AT_SetLogged", "AT_SetUnLogged", "AT_SetAccessMethod"}
+    validate = plugin.split("\nvalidate_alter_table_cmds_pre(", 1)[1].split("\n}", 1)[0]
+    cases = set(re.findall(r"case (AT_\w+):", validate))
+    if actions - cases or not local_or_rejected <= actions:
+        raise RuntimeError(f"review ALTER classifications for {sorted(actions)}")
+    print(f"PG rewrite producers {sorted(writers)}")
+    print(f"Raw rewrite actions {sorted(actions)}")
+    return actions - local_or_rejected
+
+
+def compare_rewrites(observed):
+    actions = rewrite_actions(PG / "src", (EXT / "pg_ddlsync.c").read_text())
+    keys = {"AT_AlterColumnType": "type", "AT_AddColumn": "add", "AT_SetExpression": "expr"}
+    if keys.keys() != actions:
+        raise RuntimeError(f"review rewrite probes for {keys.keys() ^ actions}")
+    expected = set(product(actions, repeat=2)) | set(permutations(actions, 3))
+    failed = 0
+    for order in sorted(expected):
+        key = "_".join(keys[action] for action in order)
+        actual = observed["rewrite"].get(key)
+        if actual != order:
+            print(f"  rw_{key} expected {order}, got {actual}")
+            failed += 1
+    print(f"PG rewrite orders in publisher probes: {len(expected)-failed}/{len(expected)}")
+    return bool(failed)
 
 
 def compare(work):
@@ -129,7 +180,7 @@ AND typtype IN ('b','r','m') AND left(typname,1)<>'_'"""], text=True)
     reference = collect(pg, parsed, builtins, enums)
     print(f"pg_ddlsync (SQL regression and {len(logs)} node logs)")
     observed = collect(ext, parsed, builtins, enums)
-    failed = False
+    failed = compare_rewrites(observed)
     print("Syntax presence includes expected rejections and local operations.")
     for category in ("alter", "combined", "ordered", "index_alter", "index",
                      "kind", "constraint", "rename", "comment", "schema", "drop",
