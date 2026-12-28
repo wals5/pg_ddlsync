@@ -41,7 +41,8 @@ FROM pg_subscription WHERE subname='regional'})
 
 my $us = "ALTER DATABASE postgres SET lc_monetary = 'en_US.UTF-8'";
 my $de = "ALTER DATABASE postgres SET lc_monetary = 'de_DE.UTF-8'";
-my $money = !$pub->psql('postgres', $us) && !$sub->psql('postgres', $de);
+my $english = !$pub->psql('postgres', $us);
+my $money = $english && !$sub->psql('postgres', $de);
 publish("ALTER DATABASE postgres SET IntervalStyle = 'sql_standard'");
 target("ALTER DATABASE postgres SET IntervalStyle = 'iso_8601'");
 my $xml = check_pg_config('#define USE_LIBXML 1');
@@ -254,6 +255,40 @@ INSERT INTO payments VALUES (7)});
 		check_payment($sub, 'regional', $id, "$label-retry");
 		is(target("SELECT id,v::text FROM $table"), '1|<a/><b/>', "$label-rows $table fragment after retry");
 	}
+};
+
+subtest 'LOCALE-06.default' => sub {
+	plan skip_all => 'requires en_US.UTF-8' unless $english;
+	# Only the comparison uses a collation. Neither column is collatable.
+	my $setup = q{
+CREATE TABLE ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') COLLATE "default" < (id::text || 'Z')) STORED);
+SELECT ddlsync.register_table('ranks');
+INSERT INTO ranks(id) VALUES (1);
+CREATE TABLE words(id int PRIMARY KEY, label text);
+SELECT ddlsync.register_table('words')};
+	publish("$setup; INSERT INTO payments VALUES (10)");
+	check_payment($sub, 'regional', 10);
+	target("CREATE DATABASE english TEMPLATE template0 LOCALE 'en_US.UTF-8'");
+	$sub->safe_psql('english', q{
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+SET pg_ddlsync.require_ready_slot = off;
+} . $setup);
+	my $value = 'SELECT hit FROM ranks WHERE id=1';
+	is(publish($value), 'f', 'LOCALE-06.default@source C sorts Z before a');
+	is(target($value), 'f', 'LOCALE-06.default@aligned matching locales store the same result');
+	is($sub->safe_psql('english', $value), 't', 'LOCALE-06.default@english English sorts a before Z');
+	my $report = "\\set table public.ranks\n\\i tools/schema.sql";
+	my $control = "\\set table public.words\n\\i tools/schema.sql";
+	my $source = publish($report);
+	my $other = $sub->safe_psql('english', $report);
+	is(target($report), $source, 'LOCALE-06.default@match matching locales give identical reports');
+	isnt($sub->safe_psql('english', $control), publish($control),
+		'LOCALE-06.default@column a text column exposes the locale mismatch');
+	like($other, qr/collation \\"default\\".*locale\\": \\"en_US/,
+		'LOCALE-06.default@locale the report names the database locale used by the comparison');
+	isnt($other, $source, 'LOCALE-06.default@report the generation expression alone exposes the mismatch');
 };
 
 $sub->stop;
