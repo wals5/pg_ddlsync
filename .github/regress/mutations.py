@@ -48,6 +48,11 @@ MUTATIONS = [
      "type == CIRCLEOID;", "false;"),
     ("096", "CON-10.commit@atomic", C,
      "lock_stored_addition(registry, castNode(AlterTableStmt, raw->stmt));", "(void) 0;"),
+    ("066", "ROUTE-15.named@atomic", C,
+     "same_names(slots, pending_routes->slots)", "true"),
+    ("097", "MIX-24.add-first@columns-c", C,
+     "reset_defaults = lappend(reset_defaults, cname);",
+     "reset_defaults = list_make1(cname);"),
 ]
 
 

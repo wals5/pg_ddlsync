@@ -286,7 +286,7 @@ Registration copies logical definitions. Physical placement and tuning, includin
 
 Moving a table or index to another tablespace stays local. Registration, refresh and incremental index creation omit the publisher's tablespace. Each subscriber uses its own defaults for new indexes. On registered tables, `CREATE INDEX` rejects an explicit `TABLESPACE` clause. Use `default_tablespace` for local placement.
 
-Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Related type changes replay together before new generated columns, in either input order.
+Use `ADD CONSTRAINT ... UNIQUE USING INDEX` or `PRIMARY KEY USING INDEX` to attach an existing unique index on both nodes. A multi-action `ALTER TABLE` can also reuse the name of a constraint removed by `DROP COLUMN`. Replay keeps column additions, type changes and `SET EXPRESSION` actions from one statement in a single `ALTER TABLE`. Generated columns use the new types. Rebuilt checks and unique indexes see the completed row.
 
 When a column expression names an index on its own table, create the index before setting the expression. An empty table cannot bootstrap with that reference. Register first and then set the default or add the generated column. When attaching an index under a new name, put dependent new columns and generation expressions in a later statement. The same rule applies to references inside arrays, composite fields, ranges, multiranges and defaults inherited from a domain. Reusing an index name in one statement can make it refer to a different index during replay.
 

@@ -373,6 +373,17 @@ check_schema_allowed(const char *schema)
 						schema ? schema : "")));
 }
 
+/* Resolve the name again if a concurrent schema rename finishes while waiting. */
+static Oid
+lock_schema_by_name(const char *name, LOCKMODE mode, bool missing_ok)
+{
+	ObjectAddress addr = get_object_address(OBJECT_SCHEMA,
+											(Node *) makeString(pstrdup(name)),
+											NULL, mode, missing_ok);
+
+	return addr.objectId;
+}
+
 static List *
 relation_all_puboids(Oid relid)
 {
@@ -2906,15 +2917,21 @@ replay_heap_lockmode(Node *stmt)
 	return AccessExclusiveLock;
 }
 
+/* Recheck the qualified name if the table moves during the lock wait. */
+static Oid
+lock_event_table(const DDLEvent *event, LOCKMODE lockmode)
+{
+	RangeVar   *target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
+
+	return RangeVarGetRelid(target, lockmode, true);
+}
+
 static Oid
 lock_replay_target(Oid registry, const DDLEvent *event, LOCKMODE lockmode)
 {
-	RangeVar   *target;
-	Oid			relid;
+	Oid			relid = lock_event_table(event, lockmode);
 	XLogRecPtr	lsn;
 
-	target = makeRangeVar(pstrdup(event->schema), pstrdup(event->table), -1);
-	relid = RangeVarGetRelid(target, lockmode, true);
 	if (!OidIsValid(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_UNDEFINED_TABLE),
@@ -2991,9 +3008,10 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		bootstrap_sql = parse_register_payload(event->sql, &pub_is_empty, &col_sig);
 
-		nspoid = get_namespace_oid(event->schema, true);
+		/* Even an existing, unmapped table needs a stable schema name. */
+		nspoid = lock_schema_by_name(event->schema, AccessShareLock, true);
 		relid = OidIsValid(nspoid)
-			? get_relname_relid(event->table, nspoid) : InvalidOid;
+			? lock_event_table(event, AccessShareLock) : InvalidOid;
 
 		if (!OidIsValid(relid))
 		{
@@ -3034,7 +3052,6 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			XLogRecPtr	lsn;
 			char		srstate;
 
-			LockRelationOid(relid, AccessShareLock);
 			subrel = table_open(relid, NoLock);
 			validate_managed_table(subrel);
 			(void) build_column_signature(subrel, col_sig);
@@ -3187,6 +3204,18 @@ subscription_matches(const ArrayType *array)
 	return false;
 }
 
+/* Core reports the channel INSERT. Identify the business table as well. */
+static void
+apply_error_context(void *arg)
+{
+	const DDLEvent *event = arg;
+
+	if (event->op != DDL_UNSUPPORTED)
+		errcontext("applying pg_ddlsync %s event for table %s",
+				   ddl_operation_names[event->op],
+				   quote_qualified_identifier(event->schema, event->table));
+}
+
 static void
 channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 			   uint32 options, BulkInsertStateData *bistate)
@@ -3239,10 +3268,17 @@ channel_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	nestlevel = push_ddlsync_sql_settings();
 	PG_TRY();
 	{
+		ErrorContextCallback context;
+
+		context.callback = apply_error_context;
+		context.arg = &event;
+		context.previous = error_context_stack;
+		error_context_stack = &context;
 		apply_event(rel, slot, &event, op);
 	}
 	PG_FINALLY();
 	{
+		/* PG_FINALLY has restored the previous error context stack. */
 		AtEOXact_GUC(false, nestlevel);
 	}
 	PG_END_TRY();
@@ -3693,7 +3729,26 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				 errmsg("cannot call %s on a subscriber database", fnname)));
 
 	LockRelationOid(registry, RowExclusiveLock);
-	rel = table_open(relid, AccessExclusiveLock);
+
+	/*
+	 * RENAME SCHEMA locks the namespace, not its tables. Lock it before
+	 * the table, as in DROP SCHEMA, and retry if SET SCHEMA moved the
+	 * table during the wait. Keep both locks through registration commit.
+	 */
+	for (;;)
+	{
+		Oid			nspoid = get_rel_namespace(relid);
+
+		if (OidIsValid(nspoid))
+			LockDatabaseObject(NamespaceRelationId, nspoid, 0, AccessShareLock);
+		rel = table_open(relid, AccessExclusiveLock);
+		if (RelationGetNamespace(rel) == nspoid)
+			break;
+
+		table_close(rel, AccessExclusiveLock);
+		if (OidIsValid(nspoid))
+			UnlockDatabaseObject(NamespaceRelationId, nspoid, 0, AccessShareLock);
+	}
 
 	if (relid == *channel_out || relid == registry)
 		ereport(ERROR,
@@ -4646,6 +4701,19 @@ check_column_rewrites(Relation rel, TupleDesc old_desc)
 }
 
 static void
+begin_alter_action(StringInfo sql, const char *schema, const char *table)
+{
+	if (sql->data)
+		appendStringInfoString(sql, ", ");
+	else
+	{
+		initStringInfo(sql);
+		appendStringInfo(sql, "ALTER TABLE ONLY %s.%s ",
+						 quote_identifier(schema), quote_identifier(table));
+	}
+}
+
+static void
 finish_alter_table(DDLCommand *command)
 {
 	AlterTableStmt *alter = castNode(AlterTableStmt, command->stmt);
@@ -4656,12 +4724,12 @@ finish_alter_table(DDLCommand *command)
 	Relation	rel = table_open(relid, AccessShareLock);
 	TupleDesc	desc = RelationGetDescr(rel);
 	List	   *dropped_defaults = NIL;
+	List	   *reset_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *renamed_indexes;
 	List	   *remaining = NIL;
 	List	   *checks = NIL;
-	StringInfoData type_sql = {0};
-	StringInfoData expr_sql = {0};
+	StringInfoData rewrite = {0};
 	bool		check_enums = false;
 	bool		has_ri = false;
 	ListCell   *lc;
@@ -4749,46 +4817,23 @@ finish_alter_table(DDLCommand *command)
 		else if (cmd->subtype == AT_AlterColumnType || cmd->subtype == AT_SetExpression)
 		{
 			AttrNumber	attnum = get_attnum(relid, cmd->name);
-			StringInfo	sql = cmd->subtype == AT_AlterColumnType ? &type_sql : &expr_sql;
 
 			if (!AttributeNumberIsValid(attnum))
 				elog(ERROR, "altered column \"%s\" not found", cmd->name);
 
-			if (sql->data == NULL)
-			{
-				initStringInfo(sql);
-				appendStringInfo(sql, "ALTER TABLE ONLY %s.%s ",
-								 quote_identifier(schema), quote_identifier(table));
-			}
-			else
-				appendStringInfoString(sql, ", ");
-			appendStringInfo(sql, "ALTER COLUMN %s ", quote_identifier(cmd->name));
+			begin_alter_action(&rewrite, schema, table);
+			appendStringInfo(&rewrite, "ALTER COLUMN %s ", quote_identifier(cmd->name));
 			if (cmd->subtype == AT_AlterColumnType)
-				appendStringInfo(sql, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
+				appendStringInfo(&rewrite, "TYPE %s", format_column_type(TupleDescAttr(desc, attnum - 1)));
 			else
-				appendStringInfo(sql, "SET EXPRESSION AS (%s)",
+				appendStringInfo(&rewrite, "SET EXPRESSION AS (%s)",
 								 generation_expression(rel, attnum, renamed_indexes));
 		}
-	}
-
-	/*
-	 * PostgreSQL rebuilds shared constraints after all type changes
-	 * and resolves new generated columns against the resulting types.
-	 */
-	if (type_sql.data)
-		emit_command(command, DDL_EXEC, type_sql.data);
-
-	foreach(lc, alter->cmds)
-	{
-		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
-
-		if (cmd->subtype == AT_AddColumn)
+		else if (cmd->subtype == AT_AddColumn)
 		{
-			const char *cname = castNode(ColumnDef, cmd->def)->colname;
+			char	   *cname = castNode(ColumnDef, cmd->def)->colname;
 			AttrNumber	attnum;
 			Form_pg_attribute att;
-			StringInfoData sql;
-			bool		inherited;
 
 			if (SPI_fnumber(pre->desc, cname) > 0)
 				continue;
@@ -4798,40 +4843,35 @@ finish_alter_table(DDLCommand *command)
 				elog(ERROR, "newly added column \"%s\" not found", cname);
 			att = TupleDescAttr(desc, attnum - 1);
 
-			initStringInfo(&sql);
-			appendStringInfo(&sql, "ALTER TABLE ONLY %s.%s ADD COLUMN ",
-							 quote_identifier(schema),
-							 quote_identifier(table));
-			format_column_def(rel, att, &sql, renamed_indexes);
+			begin_alter_action(&rewrite, schema, table);
+			appendStringInfoString(&rewrite, "ADD COLUMN ");
+			format_column_def(rel, att, &rewrite, renamed_indexes);
 
 			/*
 			 * Use the publisher's inherited default (including NULL) for
 			 * old rows. Drop the temporary override in the same transaction
 			 * so later ALTER DOMAIN changes still affect the column.
 			 */
-			inherited = !att->atthasdef && get_typtype(att->atttypid) == TYPTYPE_DOMAIN;
-			if (inherited)
+			if (!att->atthasdef && get_typtype(att->atttypid) == TYPTYPE_DOMAIN)
 			{
 				Node	   *expr = get_typdefault(att->atttypid);
 
 				check_early_index_refs(expr, renamed_indexes);
-				appendStringInfo(&sql, " DEFAULT %s",
+				appendStringInfo(&rewrite, " DEFAULT %s",
 								 expr ? deparse_catalog_expr(expr, NULL) : "NULL");
+				reset_defaults = lappend(reset_defaults, cname);
 			}
-			check_enums = true;
-			emit_command(command, DDL_EXEC, sql.data);
-			if (inherited)
-				emit_command(command, DDL_EXEC,
-						   format_default_change(schema, table, cname, NULL));
 		}
 	}
 
-	/* A shared CHECK must see all replacement expressions in one rewrite. */
-	if (expr_sql.data)
-	{
-		check_enums = true;
-		emit_command(command, DDL_EXEC, expr_sql.data);
-	}
+	/*
+	 * Let core order the passes and validate CHECKs and unique indexes
+	 * once, against the completed row, including all generated values.
+	 */
+	if (rewrite.data)
+		emit_command(command, DDL_EXEC, rewrite.data);
+	foreach_ptr(char, name, reset_defaults)
+		emit_command(command, DDL_EXEC, format_default_change(schema, table, name, NULL));
 
 	/*
 	 * A column's attnotnull flag does not describe the name or validation
@@ -4926,7 +4966,7 @@ finish_alter_table(DDLCommand *command)
 	}
 
 	/* One check against the final layout, in the same transaction. */
-	if (check_enums || type_sql.data)
+	if (check_enums || rewrite.data)
 		emit_enum_check(command, rel);
 	table_close(rel, AccessShareLock);
 }
@@ -5542,13 +5582,15 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 
 	if (r->renameType == OBJECT_SCHEMA)
 	{
-		Oid			nspoid = get_namespace_oid(r->subname, true);
+		Oid			nspoid;
 		Oid			hit;
 
 		if (strcmp(r->subname, DDLSYNC_SCHEMA) == 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot rename schema \"%s\"", DDLSYNC_SCHEMA)));
+		/* Take RenameSchema's lock before scanning for new registrations. */
+		nspoid = lock_schema_by_name(r->subname, AccessExclusiveLock, false);
 		hit = find_managed_rel_in_schema(read_managed_relids(cmd->registry), nspoid);
 		if (OidIsValid(hit) && !subscriber_override(cmd, hit))
 			ereport_unsupported_managed_ddl(hit);

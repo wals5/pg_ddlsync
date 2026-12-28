@@ -37,7 +37,9 @@ sub reject
 	like($err, $reason, $case ? "$case\@diagnostic identifies the problem" : 'invalid list diagnostic');
 }
 
-for my $bad ('shop,shop', 'shop,', 'wrong-name', ' ', 'x' x 64)
+reject("$config = 'shop,shop'", qr/Use distinct, comma-separated replication slot names/,
+	'ROUTE-14.duplicate');
+for my $bad ('shop,', 'wrong-name', ' ', 'x' x 64)
 {
 	reject("$config = '$bad'", qr/invalid value for parameter/);
 }

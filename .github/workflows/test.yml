@@ -55,13 +55,15 @@ jobs:
           make -s -C previous PG_CONFIG="$RUNNER_TEMP/previous/bin/pg_config" install
           echo "PG_DDLSYNC_PREVIOUS_INSTALL=$RUNNER_TEMP/previous" >> "$GITHUB_ENV"
 
-      - name: Run SQL regression and TAP tests
-        working-directory: postgres
-        run: make -j"$(nproc)" -C contrib/pg_ddlsync check PROVE_FLAGS="--timer -j 3"
-
-      - name: Check case IDs and required observations against the test matrix
+      - name: Run SQL and TAP tests and match entry points to passing matrix observations
         working-directory: postgres/contrib/pg_ddlsync
-        run: perl tools/check_matrix.pl
+        run: |
+          trace=$(mktemp -d)
+          make PG_CFLAGS="--coverage -O0 -fdump-ipa-cgraph=$trace/calls" SHLIB_LINK=--coverage pg_ddlsync.so
+          GCOV_PREFIX="$trace" GCOV_PREFIX_STRIP=100 PERL5OPT="-I$PWD/.github/regress -MTrace" \
+            make -j"$(nproc)" check PROVE_FLAGS="--timer -j 3"
+          perl tools/check_matrix.pl tmp_check/log "$trace/observations"
+          python3 .github/regress/entrypoints.py "$trace"
 
       - name: Compare table DDL and column types with PostgreSQL regression SQL
         working-directory: postgres/contrib/pg_ddlsync

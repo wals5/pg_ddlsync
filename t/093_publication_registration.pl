@@ -87,8 +87,8 @@ FROM pg_stat_activity WHERE pid = $waiting_pid}) or die "$case second command st
 	if ($live)
 	{
 		my $columns = $change eq 'set' ? 'qty:,tax:s' : 'tax:s';
-		my $events = $change eq 'set' ? 3 : 2;
-		$state = $table_won ? "$original{$change}|1|$events" : 's|1|1';
+		# Registration plus one ALTER event, even for two added columns.
+		$state = $table_won ? "$original{$change}|1|2" : 's|1|1';
 		is($pub->safe_psql('postgres', q{
 SELECT string_agg(attname || ':' || attgenerated::text, ',' ORDER BY attnum)
 FROM pg_attribute WHERE attrelid = 'invoice'::regclass AND attname IN ('tax', 'qty')}),

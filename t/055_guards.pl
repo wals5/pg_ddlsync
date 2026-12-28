@@ -80,21 +80,39 @@ SELECT ddlsync.register_table('orders');
 });
 $pub->wait_for_catchup('native');
 
+is($pub->safe_psql('postgres', q{
+SELECT am.amname, tam.amname FROM pg_class c
+JOIN pg_am am ON am.oid = c.relam
+JOIN pg_class toast ON toast.oid = c.reltoastrelid
+JOIN pg_am tam ON tam.oid = toast.relam
+WHERE c.oid = 'ddlsync.ddl_channel'::regclass}),
+	'ddlsync_am|heap', 'CHAN-01.indexed@storage channel uses heap for TOAST');
+
 my $events = 'SELECT * FROM ddlsync.ddl_channel ORDER BY event_id';
 my $before = $pub->safe_psql('postgres', $events);
 isnt($before, '', 'registration provides a channel row to update');
 rejected($pub, "UPDATE ddlsync.ddl_channel SET table_name = 'changed'",
-	qr/UPDATE is not supported on ddlsync.ddl_channel/, 'channel UPDATE');
+	qr/UPDATE is not supported on ddlsync.ddl_channel/, 'channel UPDATE', 'CHAN-01.update');
 rejected($pub, q{COPY ddlsync.ddl_channel FROM STDIN WITH (FORMAT csv);
 1,node,00000000-0000-0000-0000-000000000001,ddl,public,orders,{p_biz},test,2025-01-01
 \.
-}, qr/COPY into ddlsync.ddl_channel is not supported/, 'channel COPY');
-# Without an index PostgreSQL routes ON CONFLICT through ordinary insert.
-rejected($pub, q{
+}, qr/COPY into ddlsync.ddl_channel is not supported/, 'channel COPY', 'CHAN-01.copy');
+# ExecInsert uses speculative insertion only when the target has an index.
+my $insert = q{
 INSERT INTO ddlsync.ddl_channel SELECT * FROM ddlsync.ddl_channel
-ON CONFLICT DO NOTHING},
-	qr/accepts only incremental logical replication inserts/, 'channel ON CONFLICT');
-is($pub->safe_psql('postgres', $events), $before, 'channel contents are unchanged');
+ON CONFLICT DO NOTHING};
+rejected($pub, $insert, qr/accepts only incremental logical replication inserts/,
+	'channel ON CONFLICT', 'CHAN-01.plain');
+# The supported channel stays index-free, so the speculative callback
+# cannot be reached through ON CONFLICT on that table.
+rejected($pub, 'CREATE INDEX channel_probe ON ddlsync.ddl_channel(event_id)',
+	qr/cannot alter or drop pg_ddlsync internal tables/,
+	'channel index creation', 'CHAN-01.indexed');
+is($pub->safe_psql('postgres', q{
+SELECT count(*) FROM pg_index WHERE indrelid='ddlsync.ddl_channel'::regclass}),
+	'0', 'CHAN-01.indexed@indexes channel remains index-free');
+is($pub->safe_psql('postgres', $events), $before,
+	'CHAN-01.indexed@history channel contents are unchanged');
 
 my $rule = 'CREATE RULE keep AS ON DELETE TO orders DO INSTEAD NOTHING';
 my $policy = 'CREATE POLICY visible ON orders USING (true)';
@@ -109,7 +127,7 @@ is($sub->safe_psql('postgres', q{
 SELECT relhasrules, EXISTS (SELECT FROM pg_policy WHERE polrelid = c.oid),
        (SELECT qty FROM orders)
 FROM pg_class c WHERE c.oid = 'orders'::regclass}), 'f|f|2',
-	'only the subsequent column and row replicate');
+	'CHAN-01.indexed@next only the subsequent column and row replicate');
 
 $sub->stop;
 $pub->stop;
