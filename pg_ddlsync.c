@@ -932,7 +932,7 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 }
 
 static bool types_have_references(List *types);
-static bool ordered_values_have_references(List *args);
+static bool values_have_references(List *args);
 
 /* Built-in reg* types have an implicit binary cast to oid. */
 static bool
@@ -987,9 +987,9 @@ is_reference_range(Oid type)
 		types_have_references(list_make1_oid(type));
 }
 
-/* Both operators and direct function calls can order nested values. */
+/* Ordering and hashing nested values can use the numeric OIDs of their fields. */
 static bool
-orders_references(Node *node, Oid fn, List *args)
+uses_reference_oids(Node *node, Oid fn, List *args)
 {
 	ListCell   *lc;
 
@@ -1014,6 +1014,8 @@ orders_references(Node *node, Oid fn, List *args)
 		case F_ARRAY_GT:
 		case F_ARRAY_GE:
 		case F_BTARRAYCMP:
+		case F_HASH_ARRAY:
+		case F_HASH_ARRAY_EXTENDED:
 		case F_WIDTH_BUCKET_ANYCOMPATIBLE_ANYCOMPATIBLEARRAY:
 		case F_ARRAY_LARGER:
 		case F_ARRAY_SMALLER:
@@ -1025,6 +1027,8 @@ orders_references(Node *node, Oid fn, List *args)
 		case F_RECORD_GT:
 		case F_RECORD_GE:
 		case F_BTRECORDCMP:
+		case F_HASH_RECORD:
+		case F_HASH_RECORD_EXTENDED:
 		case F_RECORD_LARGER:
 		case F_RECORD_SMALLER:
 		case F_RECORD_IMAGE_LT:
@@ -1032,7 +1036,7 @@ orders_references(Node *node, Oid fn, List *args)
 		case F_RECORD_IMAGE_GT:
 		case F_RECORD_IMAGE_GE:
 		case F_BTRECORDIMAGECMP:
-			return ordered_values_have_references(args);
+			return values_have_references(args);
 		default:
 			return false;
 	}
@@ -1055,7 +1059,7 @@ contains_local_oid(Node *node, void *context)
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
 	if (IsA(node, MinMaxExpr) &&
-		ordered_values_have_references(castNode(MinMaxExpr, node)->args))
+		values_have_references(castNode(MinMaxExpr, node)->args))
 		return true;
 
 	/* PostgreSQL represents lexicographic ordering separately from OpExpr. */
@@ -1063,8 +1067,8 @@ contains_local_oid(Node *node, void *context)
 	{
 		RowCompareExpr *row = castNode(RowCompareExpr, node);
 
-		if (ordered_values_have_references(row->largs) ||
-			ordered_values_have_references(row->rargs))
+		if (values_have_references(row->largs) ||
+			values_have_references(row->rargs))
 			return true;
 	}
 
@@ -1107,7 +1111,7 @@ contains_local_oid(Node *node, void *context)
 			arg = linitial(args);
 	}
 
-	if (orders_references(node, fn, args))
+	if (uses_reference_oids(node, fn, args))
 		return true;
 	if ((fn == F_OIDEQ || fn == F_OIDNE) && !IsA(node, NullIfExpr))
 	{
@@ -1453,7 +1457,7 @@ queue_column_types(List *types, TupleDesc desc)
 	return types;
 }
 
-/* Only the stored fields participate in a comparison, not domain rules. */
+/* Ordering and hashing use the stored fields of each value. */
 static List *
 queue_type_members(List *types, Form_pg_type type)
 {
@@ -1488,8 +1492,8 @@ types_have_references(List *types)
 		if (oid == RECORDOID || oid == RECORDARRAYOID)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cannot determine the fields of an anonymous record used for ordering"),
-					 errhint("Cast the record to a named composite type or compare individual fields.")));
+					 errmsg("cannot determine the fields of an anonymous record used for ordering or hashing"),
+					 errhint("Cast the record to a named composite type or use individual fields.")));
 		if (is_oid_alias(oid))
 			return true;
 		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
@@ -1504,7 +1508,7 @@ types_have_references(List *types)
 
 /* Polymorphic OUT types are resolved by argument position, before planning. */
 static TupleDesc
-ordered_record_desc(Node *value)
+record_value_desc(Node *value)
 {
 	FuncExpr	call;
 	HeapTuple	proc;
@@ -1527,7 +1531,7 @@ ordered_record_desc(Node *value)
  * function with OUT parameters ask core for the actual result descriptor.
  */
 static List *
-queue_ordered_value(List *types, Node *value)
+queue_value_types(List *types, Node *value)
 {
 	Oid			type = exprType(value);
 	ListCell   *lc;
@@ -1549,8 +1553,8 @@ queue_ordered_value(List *types, Node *value)
 		CaseExpr   *expr = castNode(CaseExpr, value);
 
 		foreach(lc, expr->args)
-			types = queue_ordered_value(types, (Node *) lfirst_node(CaseWhen, lc)->result);
-		return queue_ordered_value(types, (Node *) expr->defresult);
+			types = queue_value_types(types, (Node *) lfirst_node(CaseWhen, lc)->result);
+		return queue_value_types(types, (Node *) expr->defresult);
 	}
 	else
 	{
@@ -1558,7 +1562,7 @@ queue_ordered_value(List *types, Node *value)
 
 		if (IsA(value, Const) && castNode(Const, value)->constisnull)
 			return types;
-		desc = ordered_record_desc(value);
+		desc = record_value_desc(value);
 		if (desc == NULL)
 			return list_append_unique_oid(types, type);	/* unresolved record */
 		types = queue_column_types(types, desc);
@@ -1566,18 +1570,18 @@ queue_ordered_value(List *types, Node *value)
 		return types;
 	}
 	foreach(lc, fields)
-		types = queue_ordered_value(types, lfirst(lc));
+		types = queue_value_types(types, lfirst(lc));
 	return types;
 }
 
 static bool
-ordered_values_have_references(List *args)
+values_have_references(List *args)
 {
 	List	   *types = NIL;
 	ListCell   *lc;
 
 	foreach(lc, args)
-		types = queue_ordered_value(types, lfirst(lc));
+		types = queue_value_types(types, lfirst(lc));
 	return types_have_references(types);
 }
 
