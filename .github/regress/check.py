@@ -1,6 +1,6 @@
 """Compare upstream table DDL syntax with the SQL exercised by make check."""
 
-from itertools import permutations, product
+from itertools import combinations, permutations, product
 import os
 import re
 import subprocess
@@ -132,22 +132,30 @@ def rewrite_actions(src, plugin, types):
     if found != writers or not actions:
         raise RuntimeError(f"review core rewrite dispatch, unclassified writers {writers - found}")
 
-    # Fail if a new producer appears, including a local or rejected action.
-    local_or_rejected = {"AT_SetLogged", "AT_SetUnLogged", "AT_SetAccessMethod"}
+    # Follow the shared labels and explicit fallthroughs of the precheck.
     validate = plugin.split("\nvalidate_alter_table_cmds_pre(", 1)[1].split("\n}", 1)[0]
-    cases = set(re.findall(r"case (AT_\w+):", validate))
+    arms = re.split(r"case (AT_\w+):", validate)[1:]
+    cases = set(arms[::2])
     if cases != types or not raw <= types:
         raise RuntimeError(f"review AlterTableType cases {sorted((cases ^ types) | (raw - types))}")
-    print(f"ALTER cases {len(cases)}/{len(types)}, {len(raw)} raw grammar actions")
-    if not local_or_rejected <= actions:
-        raise RuntimeError(f"review ALTER classifications for {sorted(actions)}")
+    synced, group = set(), set()
+    for name, body in zip(arms[::2], arms[1::2]):
+        group.add(name)
+        if not body.strip() or body.rstrip().endswith("pg_fallthrough;"):
+            continue
+        if "has_sync_cmd = true;" in body:
+            synced.update(group)
+        group.clear()
+    print(f"ALTER cases {len(cases)}/{len(types)}, {len(raw)} raw grammar actions, {len(synced)} sync-capable")
+    if actions - synced != {"AT_SetLogged", "AT_SetUnLogged", "AT_SetAccessMethod"}:
+        raise RuntimeError(f"review non-synchronized rewrites {sorted(actions - synced)}")
     print(f"PG rewrite producers {sorted(writers)}")
     print(f"Raw rewrite actions {sorted(actions)}")
-    return actions - local_or_rejected
+    return actions & synced, synced
 
 
 def compare_rewrites(observed, types):
-    actions = rewrite_actions(PG / "src", (EXT / "pg_ddlsync.c").read_text(), types)
+    actions, synced = rewrite_actions(PG / "src", (EXT / "pg_ddlsync.c").read_text(), types)
     keys = {"AT_AlterColumnType": "type", "AT_AddColumn": "add", "AT_SetExpression": "expr"}
     if keys.keys() != actions:
         raise RuntimeError(f"review rewrite probes for {keys.keys() ^ actions}")
@@ -160,7 +168,15 @@ def compare_rewrites(observed, types):
             print(f"  rw_{key} expected {order}, got {actual}")
             failed += 1
     print(f"PG rewrite orders in publisher probes: {len(expected)-failed}/{len(expected)}")
-    return bool(failed)
+
+    # Other actions can share state with TYPE without requesting a rewrite.
+    # This second inventory counts ordered subsequences in longer ALTERs too.
+    pairs = {pair for pair in product(synced, repeat=2) if "AT_AlterColumnType" in pair}
+    present = {pair for order in observed["ordered"] for pair in combinations(order, 2)}
+    print(f"TYPE pairs in logged SQL: {len(pairs & present)}/{len(pairs)}")
+    for pair in sorted(pairs - present):
+        print(f"  missing {pair}")
+    return bool(failed or pairs - present)
 
 
 def compare(work):
