@@ -5281,11 +5281,43 @@ check_owned_by(DDLCommand *cmd, List *options)
 	}
 }
 
+/* Before parse analysis, STORED is still an inline constraint. */
+static bool
+adds_stored_column(List *cmds)
+{
+	foreach_node(AlterTableCmd, subcmd, cmds)
+	{
+		ColumnDef  *column;
+
+		if (subcmd->subtype != AT_AddColumn || !subcmd->def ||
+			!IsA(subcmd->def, ColumnDef))
+			continue;
+		column = castNode(ColumnDef, subcmd->def);
+		foreach_node(Constraint, constraint, column->constraints)
+		{
+			if (constraint->contype == CONSTR_GENERATED &&
+				constraint->generated_kind == ATTRIBUTE_GENERATED_STORED)
+				return true;
+		}
+	}
+	return false;
+}
+
 static void
 prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 {
 	LOCKMODE	mode = AlterTableGetLockLevel(alter->cmds);
-	Oid			relid = alter->objtype == OBJECT_INDEX
+	Oid			relid;
+
+	/*
+	 * An implicit publication can finish checking this table and release
+	 * its table lock before commit. Serialize with prepare_publication()
+	 * in registration's lock order, before taking the ALTER target lock.
+	 */
+	if (alter->objtype == OBJECT_TABLE && adds_stored_column(alter->cmds))
+		LockRelationOid(cmd->registry, RowExclusiveLock);
+
+	relid = alter->objtype == OBJECT_INDEX
 		? lock_ddl_target(alter->relation, true, mode, false)
 		: AlterTableLookupRelation(alter, mode);
 
@@ -5913,8 +5945,8 @@ prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 
 	/*
 	 * Core locks explicit tables. Enabling stored values or adding implicit
-	 * members can bypass those locks. Serialize with registration's
-	 * RowExclusiveLock before core takes any table locks. A schema added
+	 * members can bypass those locks. Serialize with registration and
+	 * ADD COLUMN STORED before core takes any table locks. A schema added
 	 * by ALTER can inherit an option changed during the publication lock wait.
 	 */
 	if (IsA(cmd->stmt, CreatePublicationStmt))
