@@ -60,6 +60,17 @@ DEP-10 declares `check, index, partial × vw, wv`. The checker requires six case
 For each factor, record where the list comes from. Prefer a PostgreSQL catalog or the set of operations that can change the same state. For DEP-17 the TAP test gets the geometric types and the types using float4out or float8out from `pg_type`. The matrix lists the expected names independently. Before using each input, compare the results under the two settings. A sample that gives the same result under both settings cannot detect precision loss. Use both directions for a pair of writers and check every session in a multi-command procedure.
 
 
+### Deriving cases from execution paths
+
+Start at an observable effect in PostgreSQL. Trace every way to request it, then follow the plugin entry points through capture, apply and forwarding. Record the first state where two plausible implementations disagree. The [source and execution checks](docs/validation.md#source-and-execution-checks) inventory the entry points and recover the rewrite actions from PG19.
+
+| Effect | Independent source of dimensions | Cases and distinguishing observations |
+| --- | --- | --- |
+| Validate a rewritten tuple | In `tablecmds.c`, follow assignments to `tab->rewrite` back through `ATPrepCmd`, `ATExecCmd` and `gram.y`. Inspect the checks and indexes rebuilt after the rewrite. | MIX-25 covers input orders. MIX-24 makes rounding require an added value. MIX-26 uses two distinct keys that collide if only half the change is visible. |
+| Bind a registration to a name | `RenameSchema` locks a namespace. `RangeVarGetRelidExtended` rechecks the table name after a wait. The registry identifies a table by OID. | CON-11 through CON-14 vary the object that moves, node, lock order, commit and abort. Check the old OID, published name, mapping and first write. Keep the conflicting index name in a separate recovery case. |
+| Recheck required destinations | `remember_route` compares the subtransaction, explicit setting, publications and slots in order. | ROUTE-15.named holds the first three equal, repeats a slot, then changes only its name. Losing just the second slot must roll back every action. |
+| Dispatch an insert | PG19 `ExecInsert` requires an index for speculative insertion. | CHAN-01 verifies the normal insert diagnostic, the refusal to create an index and the empty index inventory. Keep the speculative callback listed as unexecuted. |
+
 ## First use
 
 ### Connect two databases
@@ -546,6 +557,9 @@ For each regression, record the closest existing case and the difference it miss
 
 | Earlier coverage | What could still go wrong | Additional evidence |
 | --- | --- | --- |
+| MIX-01 and MIX-25 exercise rewrite order. | Separate statements can produce the right final columns but fail before the last statement. | MIX-24 and MIX-26 force an invalid intermediate CHECK or unique key while keeping both the initial and final data valid. |
+| Registration races used table locks or publication locks. | A schema rename need not lock the table. A table name can resolve to a different OID after a wait. | CON-11 through CON-14 observe the blocker, identity and next write on both paths. |
+| ROUTE-15 changed subtransactions or readiness modes. | The earlier comparison can short-circuit before slot names are compared. | ROUTE-15.named exercises both results of that comparison. A mutation ignoring the second list must fail the atomicity check. |
 | CON-06 and CON-07 started with a generated column and changed registration. | An existing registration can gain a stored column while its outgoing publication changes. On a relay the change comes through apply. | CON-08 through CON-10 cross the two operations and check the next row at the final destination. |
 | LOCALE-06 checked one comparison form. | A different expression node can carry the input collation. Two databases can have the same locale name and different ICU rules. | LOCALE-06 and LOCALE-07 isolate column and expression paths, compare stored results and include fixed C controls. |
 | REC-04 varied array input at the destination. | Money formatting at either end can change a value even when restore succeeds. | REC-21 varies the two sessions independently and checks amounts as numbers, including an insert after restore. |
