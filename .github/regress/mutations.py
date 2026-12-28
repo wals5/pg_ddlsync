@@ -31,7 +31,7 @@ MUTATIONS = [
      "LockRelationOid(cmd->registry, ShareLock);",
      "LockRelationOid(cmd->registry, AccessShareLock);"),
     ("094", "DEP-14.check-float@error", C,
-     "if (extra_float_digits <= 0 && (type == FLOAT4OID", "if (false && (type == FLOAT4OID"),
+     "if (extra_float_digits <= 0 && has_float_output(type))", "if (false)"),
     ("094", "DEP-15.partial-fallback@error", C,
      "if (!equal(rule->schemas, after.schemas))", "if (false)"),
 ]
@@ -53,10 +53,10 @@ def verify(result, label, mutant):
     output = result.stdout
     expected = "not ok" if mutant else "ok"
     match = rf"^[ \t]*{expected} \d+ - {re.escape(label)}(?: |$)(?!.*#\s*(?:SKIP|TODO))"
-    if (bool(result.returncode) != mutant
+    if (result.returncode != int(mutant)
             or not re.search(match, output, re.M | re.I)
             or not re.search(r"^1\.\.\d+$", output, re.M)
-            or "Bailout" in output or "Parse errors:" in output):
+            or re.search(r"Bail ?out[! ]|Parse errors:|Wstat: .*Signal:", output, re.I)):
         print(output[-3000:])
         raise SystemExit(f"expected {expected} for {label}")
     print(f"{label} {expected}", flush=True)

@@ -2583,6 +2583,26 @@ typedef struct RebuildRule
 	List	   *schemas;
 } RebuildRule;
 
+/* Geometric types also use float8out_internal for their coordinates. */
+static bool
+has_float_output(Oid type)
+{
+	return type == FLOAT4OID || type == FLOAT8OID ||
+		type == POINTOID || type == LSEGOID || type == PATHOID ||
+		type == BOXOID || type == POLYGONOID || type == LINEOID ||
+		type == CIRCLEOID;
+}
+
+/* The operator and its support function can be in different schemas. */
+static Oid
+operator_schema(Oid opno)
+{
+	ObjectAddress address;
+
+	ObjectAddressSet(address, OperatorRelationId, opno);
+	return get_object_namespace(&address);
+}
+
 static bool
 collect_rebuild_context(Node *node, RebuildRule *rule)
 {
@@ -2593,7 +2613,17 @@ collect_rebuild_context(Node *node, RebuildRule *rule)
 		castNode(FuncExpr, node)->funcformat == COERCE_EXPLICIT_CALL)
 		rule->schemas = lappend_oid(rule->schemas,
 									get_func_namespace(castNode(FuncExpr, node)->funcid));
-	if (IsA(node, Const) && !castNode(Const, node)->constisnull &&
+	else if (IsA(node, OpExpr) || IsA(node, DistinctExpr) || IsA(node, NullIfExpr))
+		rule->schemas = lappend_oid(rule->schemas, operator_schema(((OpExpr *) node)->opno));
+	else if (IsA(node, ScalarArrayOpExpr))
+		rule->schemas = lappend_oid(rule->schemas,
+									operator_schema(castNode(ScalarArrayOpExpr, node)->opno));
+	else if (IsA(node, RowCompareExpr))
+	{
+		foreach_oid(opno, castNode(RowCompareExpr, node)->opnos)
+			rule->schemas = lappend_oid(rule->schemas, operator_schema(opno));
+	}
+	else if (IsA(node, Const) && !castNode(Const, node)->constisnull &&
 		(extra_float_digits <= 0 || !Array_nulls))
 	{
 		List	   *types = list_make1_oid(exprType(node));
@@ -2608,7 +2638,7 @@ collect_rebuild_context(Node *node, RebuildRule *rule)
 			if (!HeapTupleIsValid(tup))
 				elog(ERROR, "cache lookup failed for type %u", type);
 			form = (Form_pg_type) GETSTRUCT(tup);
-			if (extra_float_digits <= 0 && (type == FLOAT4OID || type == FLOAT8OID))
+			if (extra_float_digits <= 0 && has_float_output(type))
 				rule->setting = "extra_float_digits";
 			if (!Array_nulls && IsTrueArrayType(form))
 				rule->setting = "array_nulls";
@@ -2676,7 +2706,7 @@ check_rebuild_context(RebuildInfo *before, Oid oid, bool index)
 		if (!equal(rule->schemas, after.schemas))
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cannot rebuild \"%s\" with a function from a different schema", name),
+					 errmsg("cannot rebuild \"%s\" with a function or operator from a different schema", name),
 					 errhint("Use SET LOCAL search_path = pg_catalog and qualify the table, or recreate the rule explicitly.")));
 		return;
 	}
