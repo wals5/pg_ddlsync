@@ -1,0 +1,132 @@
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# PostgreSQL deparses and reparses dependent rules during ALTER TYPE.
+use strict;
+use warnings FATAL => 'all';
+use Test::More;
+use t::DDLSync qw(node subscribe check_payment);
+
+my $pub = node('pub', 'CREATE SCHEMA prod; CREATE PUBLICATION p_biz FOR ALL TABLES');
+my $sub = node('sub', 'CREATE SCHEMA prod');
+sub source { $pub->safe_psql('postgres', shift); }
+sub target { $sub->safe_psql('postgres', shift); }
+subscribe($pub, $sub, 'sales', undef, 'WITH (disable_on_error=true)');
+source(q{CREATE TABLE payments(id int PRIMARY KEY);
+SELECT ddlsync.register_table('payments')});
+
+my $marker = 0;
+sub migrate
+{
+	my ($sql, $label) = @_;
+	++$marker;
+	source("$sql; INSERT INTO public.payments VALUES ($marker)");
+	check_payment($sub, 'sales', $marker, $label);
+}
+
+sub overload
+{
+	my ($name, $type, $condition) = @_;
+	my $sql = "CREATE FUNCTION $name($type) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT \$1 $condition'";
+	source($sql);
+	target($sql);
+}
+
+for my $site (qw(check index partial))
+{
+	for my $kind (qw(float array fallback missing))
+	{
+		my $check = $site eq 'check';
+		my $func = $kind eq 'fallback' || $kind eq 'missing';
+		my $id = ($func ? 'DEP-15' : 'DEP-14') . ".$site-$kind";
+		my $table = "public.test_${site}_$kind";
+		my $rule = "rule_${site}_$kind";
+		my $name = "accept_${site}_$kind";
+		my ($expr, $setting, $reason);
+		if ($func)
+		{
+			overload("prod.$name", 'integer', '>= 0');
+			overload("public.$name", 'bigint', '< 10');
+			overload("prod.$name", 'numeric', '>= 0') if $kind eq 'fallback';
+			($expr, $setting, $reason) = ("prod.$name(v)", 'search_path=prod,public', qr/function.*schema/is);
+		}
+		elsif ($kind eq 'float')
+		{
+			($expr, $setting, $reason) =
+				(q{v <= '0.9999999999999999'::float8}, 'extra_float_digits=0', qr/extra_float_digits/);
+		}
+		else
+		{
+			($expr, $setting, $reason) =
+				(q{v=0 OR (v::text = ANY ('{NULL,"NULL"}'::text[])) IS FALSE}, 'array_nulls=off', qr/array_nulls/);
+		}
+		my $create = $check ? "ALTER TABLE $table ADD CONSTRAINT $rule CHECK ($expr)"
+		  : $site eq 'index' ? "CREATE UNIQUE INDEX $rule ON $table (($expr))"
+		  : "CREATE UNIQUE INDEX $rule ON $table (code) WHERE $expr";
+		migrate(qq{
+CREATE TABLE $table(id int PRIMARY KEY, v int, code int, note int);
+$create;
+SELECT ddlsync.register_table('$table');
+INSERT INTO $table VALUES (1,0,7,11)}, "$id\@setup");
+
+		my $oid = $check
+		  ? "SELECT oid FROM pg_constraint WHERE conrelid='$table'::regclass AND conname='$rule'"
+		  : "SELECT 'public.$rule'::regclass::oid";
+		my $state = qq{SELECT tableoid, pg_typeof(v), pg_typeof(note), ($oid), id, v, code, note,
+    (SELECT count(*) FROM ddlsync.ddl_channel) FROM $table ORDER BY id};
+		my $before = source($state);
+		my $change = "ALTER TABLE $table ALTER v TYPE bigint";
+		my ($rc, undef, $err) = $pub->psql('postgres',
+			"\\set VERBOSITY verbose\nBEGIN; SET $setting; $change; ROLLBACK");
+		ok($rc && $err =~ /0A000:/ && $err =~ /$rule/ && $err =~ $reason, "$id\@error")
+		  or diag($err || "accepted $change under $setting");
+		is(source($state), $before, "$id\@atomic");
+
+		# The same settings are harmless when the rule is left in place.
+		migrate("SET $setting; ALTER TABLE $table ALTER note TYPE bigint", "$id\@control");
+		my $types = "SELECT pg_typeof(v), pg_typeof(note) FROM $table";
+		is_deeply([source($types), target($types)], [('integer|bigint') x 2], "$id\@unrelated");
+
+		overload("prod.$name", 'bigint', '>= 0') if $kind eq 'missing';
+		migrate(qq{SET search_path=pg_catalog; SET extra_float_digits=3;
+SET array_nulls=on; $change}, "$id\@retry");
+		my $definition = $check ? "SELECT pg_get_constraintdef(($oid))" : "SELECT pg_get_indexdef(($oid))";
+		is(target($definition), source($definition), "$id\@object");
+		if ($func)
+		{
+			my $catalog = $check ? 'pg_constraint' : 'pg_class';
+			my $dep = qq{SELECT refobjid::regprocedure FROM pg_depend
+WHERE classid='$catalog'::regclass AND objid=($oid) AND refclassid='pg_proc'::regclass};
+			my $type = $kind eq 'fallback' ? 'numeric' : 'bigint';
+			is(source($dep), "prod.$name($type)", "$id\@dependency-pub");
+			is(target($dep), "prod.$name($type)", "$id\@dependency-sub");
+		}
+
+		# The existing row satisfies the rule. The boundary row must fail
+		# the CHECK, produce a distinct index key or miss the predicate.
+		my $v = $func ? -1 : 1;
+		my $insert = "INSERT INTO $table VALUES (2,$v,7,3000000000)";
+		for my $node ($pub, $sub)
+		{
+			my $label = "$id\@boundary-" . $node->name;
+			my ($rc, $out, $err) = $node->psql('postgres',
+				"\\set VERBOSITY verbose\nBEGIN; $insert RETURNING id; ROLLBACK");
+			if ($check)
+			{
+				ok($rc && $err =~ /23514:.*$rule/, $label) or diag($err || "accepted $insert");
+			}
+			else
+			{
+				ok(!$rc && $out eq '2', $label) or diag($err || $out);
+			}
+		}
+		migrate($check ? "INSERT INTO $table VALUES (3,0,7,3000000000)" : $insert, "$id\@progress");
+		my $rows = "SELECT id,v,code,note,pg_typeof(v) FROM $table ORDER BY id";
+		my $want = "1|0|7|11|bigint\n" . ($check ? '3|0' : "2|$v") . '|7|3000000000|bigint';
+		is(source($rows), $want, "$id\@rows-pub");
+		is(target($rows), $want, "$id\@rows-sub");
+	}
+}
+
+$sub->stop;
+$pub->stop;
+done_testing();
