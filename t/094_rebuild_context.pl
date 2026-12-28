@@ -176,6 +176,23 @@ ALTER TABLE $table $drop, ALTER v TYPE bigint, ADD CONSTRAINT valid CHECK (publi
 	is(target("SELECT id,v,pg_typeof(v) FROM $table ORDER BY id"), "1|0|bigint\n2|-1|bigint", "$id\@rows");
 }
 
+# A plain UNIQUE can take the name of an expression index lost with note.
+migrate(q{
+CREATE TABLE reuse_index(id int PRIMARY KEY, v int, note int);
+CREATE INDEX old_index ON reuse_index((abs(note)));
+SELECT ddlsync.register_table('reuse_index');
+INSERT INTO reuse_index VALUES(1,1,1)}, 'DEP-16.index@setup');
+my ($rc, undef, $err) = $pub->psql('postgres', q{
+ALTER TABLE reuse_index DROP COLUMN note, ALTER v TYPE bigint, ADD CONSTRAINT old_index UNIQUE(v)});
+is($rc, 0, 'DEP-16.index@replace') or diag($err);
+if (!$rc)
+{
+	migrate("INSERT INTO reuse_index VALUES(2,3000000000)", 'DEP-16.index@progress');
+	my $def = "SELECT pg_get_indexdef('old_index'::regclass)";
+	is(target($def), source($def), 'DEP-16.index@object');
+	is(target("SELECT id,v FROM reuse_index ORDER BY id"), "1|1\n2|3000000000", 'DEP-16.index@rows');
+}
+
 $sub->stop;
 $pub->stop;
 done_testing();

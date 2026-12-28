@@ -2780,9 +2780,11 @@ check_rebuilt_expressions(Oid relid, RebuildInfo *before, bool replay)
 	indexes = list_difference_oid(RelationGetIndexList(rel), before->indexes);
 	foreach_oid(idxoid, indexes)
 	{
+		if (!check_published_index(idxoid, get_namespace_name(RelationGetNamespace(rel)),
+								   RelationGetRelationName(rel)))
+			continue;
 		check_rebuild_context(before, idxoid, true);
-		if (check_published_index(idxoid, get_namespace_name(RelationGetNamespace(rel)),
-								  RelationGetRelationName(rel)) && replay)
+		if (replay)
 			types = queue_expression_types(types, RelationRelationId, idxoid);
 	}
 	table_close(rel, NoLock);
