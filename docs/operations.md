@@ -310,17 +310,20 @@ For a planned cutover, pause DDL and writes on the old publisher, let the subscr
 
 Logical slots do not move with a dump. Once registrations load, either [readiness setting](#publisher-promotion) can block later steps such as adding primary keys. On this isolated target only, override both settings for the `pg_restore` session. Keep the server and migration settings in place. Do not export these overrides or use them for live migrations.
 
+Set `array_nulls=on` for the same restore session. With it off, PostgreSQL can silently read `{NULL,"NULL"}` as two text values in both table data and column defaults. The restore must preserve the first element as SQL NULL and the second as the string `NULL`.
+
 ```sh
 pg_dump -Fc -d "$PUBLISHER" -f publisher.dump &&
-PGOPTIONS='-c pg_ddlsync.require_ready_ddl=off -c pg_ddlsync.required_ddl_slots=' \
+PGOPTIONS='-c array_nulls=on -c pg_ddlsync.require_ready_ddl=off -c pg_ddlsync.required_ddl_slots=' \
   pg_restore --single-transaction --exit-on-error -d "$RESTORED" publisher.dump
 ```
 
 Stop on any error. A restore error rolls back the transaction. Correct the cause and retry only on an empty target. If an earlier attempt ran without `--single-transaction`, it may have left registrations and rows without keys. Recreate the isolated target database before retrying in that case or if the outcome is uncertain.
 
-After success, use a fresh connection. Check that the two settings match the migration policy, compare registrations and timestamps with the old publisher and expect an empty channel.
+After success, use a fresh connection. Confirm that `array_nulls` has its usual value and both readiness settings match the migration policy. Compare registrations and timestamps with the old publisher and expect an empty channel.
 
 ```sql
+SHOW array_nulls;
 SHOW pg_ddlsync.require_ready_ddl;
 SHOW pg_ddlsync.required_ddl_slots;
 SELECT relid::text, registered_at FROM ddlsync.managed_tables ORDER BY 1;
