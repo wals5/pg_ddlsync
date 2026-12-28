@@ -127,6 +127,31 @@ WHERE classid='$catalog'::regclass AND objid=($oid) AND refclassid='pg_proc'::re
 	}
 }
 
+# A new CHECK may reuse the name of a rule dropped in the same statement.
+# Neither the old function schema nor the old literal limits the replacement.
+overload('prod.before_change', 'integer', '>= 0');
+overload('public.before_change', 'bigint', '< 10');
+for my $kind (qw(constraint column))
+{
+	my $id = "DEP-16.$kind";
+	my $table = "public.reuse_$kind";
+	my $drop = $kind eq 'constraint' ? 'DROP CONSTRAINT valid' : 'DROP COLUMN note';
+	migrate(qq{
+CREATE TABLE $table(id int PRIMARY KEY, v int, note int,
+    CONSTRAINT valid CHECK (prod.before_change(v) AND note < '0.9999999999999999'::float8));
+SELECT ddlsync.register_table('$table');
+INSERT INTO $table VALUES (1,0,0)}, "$id\@setup");
+	my ($rc, undef, $err) = $pub->psql('postgres', qq{
+SET extra_float_digits=0;
+ALTER TABLE $table $drop, ALTER v TYPE bigint, ADD CONSTRAINT valid CHECK (public.before_change(v))});
+	is($rc, 0, "$id\@replace") or diag($err);
+	next if $rc;
+	migrate("INSERT INTO $table(id,v) VALUES (2,-1)", "$id\@progress");
+	my $rule = "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='$table'::regclass AND conname='valid'";
+	is(target($rule), source($rule), "$id\@object");
+	is(target("SELECT id,v,pg_typeof(v) FROM $table ORDER BY id"), "1|0|bigint\n2|-1|bigint", "$id\@rows");
+}
+
 $sub->stop;
 $pub->stop;
 done_testing();

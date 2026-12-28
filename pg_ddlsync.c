@@ -199,7 +199,7 @@ typedef struct AlterTablePreInfo
 	List	   *ident_colnames;
 	List	   *connames;
 	List	   *unvalidated;
-	List	   *implicit_drops;
+	List	   *dropped_cons;
 	RebuildInfo *rebuild;
 } AlterTablePreInfo;
 
@@ -2342,6 +2342,8 @@ capture_constraints(Oid relid, List *cmds, AlterTablePreInfo *info)
 		AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 		AttrNumber	attnum;
 
+		if (cmd->subtype == AT_DropConstraint)
+			info->dropped_cons = lappend(info->dropped_cons, pstrdup(cmd->name));
 		if (cmd->subtype != AT_DropColumn && cmd->subtype != AT_DropNotNull)
 			continue;
 		attnum = SPI_fnumber(info->desc, cmd->name);
@@ -2377,7 +2379,7 @@ capture_constraints(Oid relid, List *cmds, AlterTablePreInfo *info)
 		if (list_member_oid(dropped, con->oid) ||
 			(con->contype == CONSTRAINT_NOTNULL &&
 			 bms_is_member(extractNotNullColumn(tup), drop_not_null)))
-			info->implicit_drops = lappend(info->implicit_drops, name);
+			info->dropped_cons = lappend(info->dropped_cons, name);
 	}
 	end_catalog_scan(scan);
 }
@@ -2686,7 +2688,7 @@ check_rebuild_context(RebuildInfo *before, Oid oid, bool index)
  * references with no pg_depend entry for the changed column.
  */
 static RebuildInfo *
-capture_rebuild(Oid relid, List *cmds, bool replay)
+capture_rebuild(Oid relid, List *cmds, AlterTablePreInfo *pre)
 {
 	foreach_node(AlterTableCmd, cmd, cmds)
 	{
@@ -2701,15 +2703,17 @@ capture_rebuild(Oid relid, List *cmds, bool replay)
 			{
 				Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
 
-				if (con->contype == CONSTRAINT_CHECK)
-					before->checks = lappend_oid(before->checks, con->oid);
+				if (con->contype != CONSTRAINT_CHECK)
+					continue;
+				before->checks = lappend_oid(before->checks, con->oid);
+				/* A replacement can reuse a dropped constraint's name. */
+				if (pre && !str_list_member(pre->dropped_cons, NameStr(con->conname)))
+					remember_rule(before, con->oid, false);
 			}
 			end_catalog_scan(scan);
 			before->indexes = RelationGetIndexList(rel);
-			if (!replay)
+			if (pre)
 			{
-				foreach_oid(oid, before->checks)
-					remember_rule(before, oid, false);
 				foreach_oid(oid, before->indexes)
 					remember_rule(before, oid, true);
 			}
@@ -3051,7 +3055,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			AlterTableStmt *alter = castNode(AlterTableStmt, raw->stmt);
 
 			old_desc = prepare_replay_alter(relid, alter);
-			before = capture_rebuild(relid, alter->cmds, true);
+			before = capture_rebuild(relid, alter->cmds, NULL);
 		}
 		run_replay_ddl(raw, event->sql);
 		if (old_desc)
@@ -4443,7 +4447,7 @@ capture_alter_pre_info(Oid relid, List *cmds)
 			info->ident_colnames = lappend(info->ident_colnames, pstrdup(NameStr(att->attname)));
 	}
 	capture_constraints(relid, cmds, info);
-	info->rebuild = capture_rebuild(relid, cmds, false);
+	info->rebuild = capture_rebuild(relid, cmds, info);
 	table_close(rel, AccessShareLock);
 	return info;
 }
@@ -4587,7 +4591,6 @@ finish_alter_table(DDLCommand *command)
 	Oid			relid = command->relid;
 	Relation	rel = table_open(relid, AccessShareLock);
 	TupleDesc	desc = RelationGetDescr(rel);
-	List	   *dropped_cons = pre->implicit_drops;
 	List	   *dropped_defaults = NIL;
 	List	   *attached_cons = NIL;
 	List	   *renamed_indexes;
@@ -4622,7 +4625,6 @@ finish_alter_table(DDLCommand *command)
 			has_ri = true;
 		else if (cmd->subtype == AT_DropConstraint)
 		{
-			dropped_cons = lappend(dropped_cons, pstrdup(cmd->name));
 			if (str_list_member(pre->connames, cmd->name))
 			{
 				char	   *sql = psprintf("ALTER TABLE ONLY %s.%s DROP CONSTRAINT %s%s RESTRICT",
@@ -4783,7 +4785,7 @@ finish_alter_table(DDLCommand *command)
 		if (str_list_member(attached_cons, name))
 			continue;
 		if (!str_list_member(pre->connames, name) ||
-			str_list_member(dropped_cons, name))
+			str_list_member(pre->dropped_cons, name))
 			sql = format_add_constraint(schema, table, con);
 		else if (con->convalidated && str_list_member(pre->unvalidated, name))
 			sql = psprintf("ALTER TABLE ONLY %s.%s VALIDATE CONSTRAINT %s",
