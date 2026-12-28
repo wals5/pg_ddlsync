@@ -25,7 +25,7 @@ MUTATIONS = [
     ("024", "REC-04.array-off@history", "docs/operations.md",
      "-c array_nulls=on ", ""),
     ("053", "LOCALE-06.default@report", "tools/schema.sql",
-     "format(' :collOid %s ',", "format(' :ignoredCollOid %s ',"),
+     "SELECT '\"default\"'::regcollation::oid FROM expressions", "SELECT 0::oid FROM expressions"),
     ("085", "REF-18.array-plain@error", C, "case F_HASH_ARRAY:", ""),
     ("093", "CON-06.register-commit@catalog", C,
      "LockRelationOid(cmd->registry, ShareLock);",
