@@ -91,6 +91,48 @@ SELECT to_regclass('public.orders') IS NULL AND to_regnamespace('ddlsync') IS NU
 		't', 'REC-04.conflict@rollback leave no partial restore');
 }
 
+sub check_money_restore
+{
+	my ($db, $cmd) = @_;
+	# es_AR and C both use $, so a misplaced decimal comma can silently
+	# multiply an amount by 100. de_DE exposes a mismatch as an input error.
+	my ($comma) = grep { !$db->psql('postgres', "SET lc_monetary = '$_'") }
+	  ('es_AR.UTF-8', 'de_DE.UTF-8');
+	plan skip_all => 'requires a decimal-comma monetary locale' unless $comma;
+	$db->safe_psql('postgres', "CREATE DATABASE prices TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'");
+	$db->safe_psql('prices', q{
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+SET pg_ddlsync.require_ready_slot = off;
+SET lc_monetary = 'C';
+CREATE TABLE fees (id int PRIMARY KEY, amount money DEFAULT '$12.34');
+SELECT ddlsync.register_table('fees');
+INSERT INTO fees VALUES (1, (-45.67)::money)});
+	my $default = q{SET lc_monetary = 'C';
+SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid='fees'::regclass};
+	my $expected = $db->safe_psql('prices', $default);
+	local $ENV{PUBLISHER} = $db->connstr('prices');
+	for my $case (['dump', $comma, 'C'], ['restore', 'C', $comma], ['matched', $comma, $comma])
+	{
+		my ($key, $from, $to) = @$case;
+		my $id = "REC-21.$key";
+		my $name = "money_$key";
+		$db->safe_psql('postgres', "ALTER DATABASE prices SET lc_monetary = '$from'");
+		$db->safe_psql('postgres', "CREATE DATABASE $name TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C'");
+		$db->safe_psql('postgres', "ALTER DATABASE $name SET lc_monetary = '$to'");
+		local $ENV{RESTORED} = $db->connstr($name);
+		my $restored = run_log($cmd);
+		is_deeply([map { $db->safe_psql($_, 'SHOW lc_monetary') } ('prices', $name)],
+			[$from, $to], "$id\@settings fresh sessions keep both monetary formats");
+		is($restored ? $db->safe_psql($name, 'SELECT amount::numeric FROM fees WHERE id=1')
+			: 'restore failed', '-45.67', "$id\@history restore the original negative amount");
+		next unless $restored;
+		is($db->safe_psql($name, $default), $expected, "$id\@default the monetary literal survives");
+		is($db->safe_psql($name, 'INSERT INTO fees(id) VALUES (2) RETURNING amount::numeric'),
+			'12.34', "$id\@insert the default charges the original amount");
+	}
+}
+
 sub restore_publisher
 {
 	my ($source, $name, @options) = @_;
@@ -104,10 +146,10 @@ sub restore_publisher
 CREATE TABLE unrelated(id int PRIMARY KEY, info text);
 DROP TABLE unrelated});
 
-	# Run the full example once. Reuse its restore command for the same
-	# archive under different settings and for the simulated legacy dump.
+	# Exercise both commands from the guide. Reuse just the restore command
+	# for an existing archive and for the simulated legacy dump.
 	my ($example, $restore) = slurp_file('docs/operations.md')
-	  =~ /^```sh\n(pg_dump [^\n]+\n(.+?))^```/ms
+	  =~ /^```sh\n([^\n]*\bpg_dump -Fc [^\n]+\n(.+?))^```/ms
 	  or die 'missing publisher restore example';
 	my $shell = sub { return ['sh', '-ec', qq{cd "\$1"\n$_[0]}, 'restore', $dir] };
 	local $ENV{PUBLISHER} = $source->connstr('postgres');
@@ -119,7 +161,11 @@ DROP TABLE unrelated});
 		$example = $restore;
 	}
 	$db->command_ok($shell->($example), "restore $name without filtering publications");
-	check_guarded_restore($db, $shell->($restore), $source) unless @options;
+	unless (@options)
+	{
+		check_guarded_restore($db, $shell->($restore), $source);
+		subtest 'REC-21 publisher money restore' => sub { check_money_restore($db, $shell->($example)) };
+	}
 	return $db;
 }
 

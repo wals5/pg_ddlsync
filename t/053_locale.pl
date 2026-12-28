@@ -279,6 +279,31 @@ CREATE INDEX rank_text ON rank_keys ((id::text COLLATE "default"));
 SELECT ddlsync.register_table('rank_keys');
 CREATE TABLE words(id int PRIMARY KEY, label text);
 SELECT ddlsync.register_table('words')};
+	# The outer equality on LEAST/GREATEST uses C. Only the choice of
+	# the winning string can expose the database default.
+	my @comparisons = (
+		['any', q{%s < ANY (ARRAY['1Z','1A'])}],
+		['all', q{%s < ALL (ARRAY['1Z','1z'])}],
+		['row', q{(id, %s) < (id, '1Z')}],
+		['least', q{least(%s, '1Z') COLLATE "C" = '1a'}],
+		['greatest', q{greatest(%s, '1Z') COLLATE "C" = '1Z'}]);
+	my @cases = (['default', 'ranks'], ['implicit', 'implicit_ranks']);
+	for my $case (@comparisons)
+	{
+		my ($key, $comparison) = @$case;
+		push @cases, [$key, "ranks_$key"];
+		for my $fixed ('', 'fixed_')
+		{
+			my $name = "${fixed}ranks_$key";
+			my $left = q{(id::text || 'a')};
+			$left .= ' COLLATE "C"' if $fixed;
+			my $expr = sprintf($comparison, $left);
+			$setup .= qq{;
+CREATE TABLE $name(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS ($expr) STORED);
+SELECT ddlsync.register_table('$name');
+INSERT INTO $name(id) VALUES (1)};
+		}
+	}
 	publish("$setup; INSERT INTO payments VALUES (10)");
 	check_payment($sub, 'regional', 10);
 	target("CREATE DATABASE english TEMPLATE template0 LOCALE 'en_US.UTF-8'");
@@ -287,7 +312,7 @@ CREATE EXTENSION pg_ddlsync;
 CREATE PUBLICATION p_biz FOR ALL TABLES;
 SET pg_ddlsync.require_ready_slot = off;
 } . $setup);
-	for my $case (['default', 'ranks'], ['implicit', 'implicit_ranks'])
+	for my $case (@cases)
 	{
 		my ($key, $table) = @$case;
 		my $id = "LOCALE-06.$key";
@@ -303,6 +328,18 @@ SET pg_ddlsync.require_ready_slot = off;
 			"$id\@locale the report names the database locale used by the comparison");
 		isnt($other, $source, "$id\@report the generation expression alone exposes the mismatch");
 	}
+	for my $case (@comparisons)
+	{
+		my $key = $case->[0];
+		my $id = "LOCALE-06.$key";
+		my $table = "fixed_ranks_$key";
+		my $query = "SELECT hit FROM $table WHERE id=1";
+		is_deeply([publish($query), $sub->safe_psql('english', $query)], ['f', 'f'],
+			"$id\@value fixed C comparison sorts Z before a on both nodes");
+		my $report = "\\set table public.$table\n\\i tools/schema.sql";
+		is($sub->safe_psql('english', $report), publish($report),
+			"$id\@fixed fixed C comparison gives matching reports");
+	}
 	my $control = "\\set table public.words\n\\i tools/schema.sql";
 	isnt($sub->safe_psql('english', $control), publish($control),
 		'LOCALE-06.default@column a text column exposes the locale mismatch');
@@ -315,6 +352,53 @@ SET pg_ddlsync.require_ready_slot = off;
 	my $index = "\\set table public.rank_keys\n\\i tools/schema.sql";
 	isnt($sub->safe_psql('english', $index), publish($index),
 		'LOCALE-06.default@index the index key alone exposes the mismatch');
+};
+
+subtest 'LOCALE-07 database ICU rules' => sub {
+	plan skip_all => 'requires ICU' unless check_pg_config('#define USE_ICU 1');
+	my @dbs = ('standard_icu', 'tailored_icu');
+	for my $db (@dbs)
+	{
+		my $rules = $db eq 'tailored_icu' ? "ICU_RULES '&Z<a'" : '';
+		target("CREATE DATABASE $db TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE 'en' $rules");
+		$sub->safe_psql($db, q{
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+SET pg_ddlsync.require_ready_slot = off;
+CREATE TABLE labels(id int PRIMARY KEY, label text);
+CREATE TABLE ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') < (id::text || 'Z')) STORED);
+CREATE TABLE fixed_labels(id int PRIMARY KEY, label text COLLATE "C",
+    hit boolean GENERATED ALWAYS AS (label < 'Z') STORED);
+SELECT ddlsync.register_table('labels');
+SELECT ddlsync.register_table('ranks');
+SELECT ddlsync.register_table('fixed_labels');
+INSERT INTO labels(id, label) VALUES (1, 'a');
+INSERT INTO ranks(id) VALUES (1);
+INSERT INTO fixed_labels(id, label) VALUES (1, 'a')});
+	}
+	my $both = sub { my ($sql) = @_; return map { $sub->safe_psql($_, $sql) } @dbs };
+	my @settings = $both->(q{
+SELECT datlocprovider, datlocale, datcollate, datctype, datcollversion
+FROM pg_database WHERE datname = current_database()});
+	is($settings[1], $settings[0], 'LOCALE-07.rules@settings provider, locale and version agree');
+	# Keep the column and expression on separate tables so neither can
+	# supply the other's database collation to the schema report.
+	for my $case (['rules', 'labels', q{label < 'Z'}], ['expression', 'ranks', 'hit'])
+	{
+		my ($key, $table, $comparison) = @$case;
+		my $id = "LOCALE-07.$key";
+		is_deeply([$both->("SELECT $comparison FROM $table")], ['t', 'f'],
+			"$id\@values the database rule reverses the comparison");
+		my ($base, $custom) = $both->("\\set table public.$table\n\\i tools/schema.sql");
+		like($custom, qr/collation \\"default\\".*rules\\": \\"&Z<a\\"/,
+			"$id\@rules the report identifies the custom database rule");
+		isnt($custom, $base, "$id\@report the database rule alone changes the report");
+	}
+	is_deeply([$both->('SELECT hit FROM fixed_labels')], ['f', 'f'],
+		'LOCALE-07.rules@fixed-values C ordering agrees across databases');
+	my ($left, $right) = $both->("\\set table public.fixed_labels\n\\i tools/schema.sql");
+	is($left, $right, 'LOCALE-07.rules@fixed-report a fixed collation gives matching reports');
 };
 
 $sub->stop;

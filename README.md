@@ -221,6 +221,8 @@ Changing a filter affects future delivery. [Reconcile missed changes](docs/opera
 
 Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
 
+Adding a stored generated column locally or replaying the addition on a relay can wait for a concurrent publication change. The registry lock covers the database and is acquired before looking up the table, so even a stored addition on an unregistered table can wait. Ordinary and virtual column additions do not take this extra lock. If an incompatible publication commits first on a relay, the incoming transaction stops there. Restore `publish_generated_columns = 'none'` on the publication named in the error, then enable the incoming subscription if it disabled itself. Verify the new column and the next row on the downstream node.
+
 Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the [same build of pg_ddlsync](#installation) on every node.
 
 Registration and refresh compare column collation overrides and enum label order. The check follows arrays, domains, composite fields, ranges and multiranges. It includes direct type references and the result types of functions and operators in column and domain defaults, generated expressions, table and domain checks, and indexes. Existing tables need the same column dependencies even when their local defaults differ. Subscriber-only table checks and indexes may use additional enums. An incompatible enum stops the entire registration transaction even if the subscriber creates the table automatically.
