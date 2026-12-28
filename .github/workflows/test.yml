@@ -66,3 +66,7 @@ jobs:
       - name: Compare table DDL and column types with PostgreSQL regression SQL
         working-directory: postgres/contrib/pg_ddlsync
         run: python3 .github/regress/check.py
+
+      - name: Check that focused tests detect isolated changes
+        working-directory: postgres/contrib/pg_ddlsync
+        run: python3 .github/regress/mutations.py

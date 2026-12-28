@@ -56,7 +56,7 @@ For each change, identify the rule at risk and the operations that share state. 
 | I7. Recovery preserves committed state | Transaction boundary and restart, retry or restore conditions | Compare rows and defaults after recovery and continue writing. |
 | I8. Diagnostics distinguish known states | Two states with similar visible metadata | Establish each state independently and check which report fields distinguish it. |
 
-DEP-10 declares `check, index, partial × vw, wv`. The checker requires six cases even if a TAP loop loses a branch. Keep the TAP inputs independent of this list. Cross a third factor only when it changes the decision or the evidence. Keep valid controls beside the failing input. For every missed case, find another operation using the same mechanism and check whether it needs the same control.
+DEP-10 declares `check, index, partial × vw, wv`. The checker requires six cases even if a TAP loop loses a branch. Keep the TAP inputs independent of this list. Cross a third factor only when it changes the decision or the evidence. Keep valid controls beside the failing input. Use [mutation checks](docs/validation.md#testing-the-tests) to test whether the selected observations catch a known wrong result. For every missed case, find another operation using the same mechanism and check whether it needs the same control.
 
 ## First use
 
