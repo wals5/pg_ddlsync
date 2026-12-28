@@ -22,10 +22,22 @@ MUTATIONS = [
      "('identity sequence', s.seqrelid::regclass::text),", ""),
     ("082", "DEP-12.check@publisher", C,
      "check_rebuilt_expressions(relid, pre->rebuild, false);", "(void) 0;"),
+    ("024", "REC-04.array-off@history", "docs/operations.md",
+     "-c array_nulls=on ", ""),
+    ("053", "LOCALE-06.default@report", "tools/schema.sql",
+     "format(' :collOid %s ',", "format(' :ignoredCollOid %s ',"),
+    ("085", "REF-18.array-plain@error", C, "case F_HASH_ARRAY:", ""),
+    ("093", "CON-06.register-commit@catalog", C,
+     "LockRelationOid(cmd->registry, ShareLock);",
+     "LockRelationOid(cmd->registry, AccessShareLock);"),
+    ("094", "DEP-14.check-float@error", C,
+     "if (extra_float_digits <= 0 && (type == FLOAT4OID", "if (false && (type == FLOAT4OID"),
+    ("094", "DEP-15.partial-fallback@error", C,
+     "if (!equal(rule->schemas, after.schemas))", "if (false)"),
 ]
 
 
-def run_test(work, env, test, label, mutant):
+def run_test(work, env, test):
     script, = (work / "t").glob(test + "_*.pl")
     with tempfile.TemporaryDirectory() as data:
         log = Path(data) / "log"
@@ -34,16 +46,20 @@ def run_test(work, env, test, label, mutant):
             ["prove", "-v", "-I", str(PG / "src/test/perl"), "-I", ".", str(script)],
             cwd=work, env=dict(env, TESTDATADIR=data, TESTLOGDIR=str(log)),
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=180)
-        output = result.stdout
-        expected = "not ok" if mutant else "ok"
-        match = rf"^{expected} \d+ - {re.escape(label)}(?: |$)(?!.*#\s*(?:SKIP|TODO))"
-        if (bool(result.returncode) != mutant
-                or not re.search(match, output, re.M | re.I)
-                or not re.search(r"^1\.\.\d+$", output, re.M)
-                or "Bailout" in output or "Parse errors:" in output):
-            print(output[-3000:])
-            raise SystemExit(f"{script.name} expected {expected} for {label}")
-        print(f"{label} {expected}", flush=True)
+        return result
+
+
+def verify(result, label, mutant):
+    output = result.stdout
+    expected = "not ok" if mutant else "ok"
+    match = rf"^[ \t]*{expected} \d+ - {re.escape(label)}(?: |$)(?!.*#\s*(?:SKIP|TODO))"
+    if (bool(result.returncode) != mutant
+            or not re.search(match, output, re.M | re.I)
+            or not re.search(r"^1\.\.\d+$", output, re.M)
+            or "Bailout" in output or "Parse errors:" in output):
+        print(output[-3000:])
+        raise SystemExit(f"expected {expected} for {label}")
+    print(f"{label} {expected}", flush=True)
 
 
 def main(tmp):
@@ -72,16 +88,19 @@ def main(tmp):
     build()
     original = tmp / library.name
     shutil.copyfile(library, original)
+    baseline = {}
     for test, label, file, old, new in MUTATIONS:
         path = work / file
         source = path.read_text()
         if source.count(old) != 1:
             raise SystemExit(f"{label} needs exactly one matching change in {file}")
-        run_test(work, env, test, label, False)
+        if test not in baseline:
+            baseline[test] = run_test(work, env, test)
+        verify(baseline[test], label, False)
         path.write_text(source.replace(old, new))
         if file == C:
             build()
-        run_test(work, env, test, label, True)
+        verify(run_test(work, env, test), label, True)
         path.write_text(source)
         if file == C:
             shutil.copyfile(original, library)
