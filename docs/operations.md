@@ -280,6 +280,14 @@ Each line identifies the table, object, property and value. Matching reports pro
 
 The report includes comments on tables, user columns, constraints and indexes. It also lists domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions, and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. It follows column types and types referenced by column or domain defaults, generated expressions, table and domain checks, and indexes. This includes the result types of functions and operators used directly in those expressions. It follows array elements, domain bases, composite fields, ranges and multiranges recursively. It lists directly referenced functions, including those used by nested domain constraints, and the implementations of user-defined operators in these expressions. Compare indirect function calls, external libraries and sequence positions separately.
 
+A stored boolean can depend on the database locale even when the table has no text columns. On PostgreSQL 19 the report checks stored expressions for explicit `COLLATE "default"` and operators that take the default collation and return a noncollatable value, such as a text comparison. It also checks index key collations. Other implicit uses and comparisons inside functions can escape the report. Compare the database defaults on both nodes and check stored results by key.
+
+```sql
+SELECT datlocprovider, datlocale, datcollate, datctype, daticurules,
+       datcollversion, pg_database_collation_actual_version(oid) AS actual
+FROM pg_database WHERE datname = current_database();
+```
+
 For XML fragments such as `<a/><b/>`, use `xmloption = content` on both nodes. A subscriber using `document` can reject a native row or an added column's XML default. Align the setting for the apply worker, restart the subscription if needed and let the blocked transaction retry.
 
 For a text range, compare the range collation and its provider, locale and versions, including through multiranges. A range membership test can give different results on the same bounds under different sort rules. If the rules differed, align them and reconcile stored generated values by primary key before resuming writes. Refreshing registration leaves existing rows unchanged.

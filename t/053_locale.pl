@@ -257,7 +257,7 @@ INSERT INTO payments VALUES (7)});
 	}
 };
 
-subtest 'LOCALE-06.default' => sub {
+subtest 'LOCALE-06 database collation' => sub {
 	plan skip_all => 'requires en_US.UTF-8' unless $english;
 	# Only the comparison uses a collation. Neither column is collatable.
 	my $setup = q{
@@ -265,6 +265,12 @@ CREATE TABLE ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
     ((id::text || 'a') COLLATE "default" < (id::text || 'Z')) STORED);
 SELECT ddlsync.register_table('ranks');
 INSERT INTO ranks(id) VALUES (1);
+CREATE TABLE implicit_ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
+    ((id::text || 'a') < (id::text || 'Z')) STORED);
+SELECT ddlsync.register_table('implicit_ranks');
+INSERT INTO implicit_ranks(id) VALUES (1);
+CREATE TABLE quantities(id int PRIMARY KEY CHECK (id > 0));
+SELECT ddlsync.register_table('quantities');
 CREATE TABLE fixed_ranks(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS
     ((id::text || 'a') COLLATE "C" < (id::text || 'Z')) STORED);
 SELECT ddlsync.register_table('fixed_ranks');
@@ -281,20 +287,28 @@ CREATE EXTENSION pg_ddlsync;
 CREATE PUBLICATION p_biz FOR ALL TABLES;
 SET pg_ddlsync.require_ready_slot = off;
 } . $setup);
-	my $value = 'SELECT hit FROM ranks WHERE id=1';
-	is(publish($value), 'f', 'LOCALE-06.default@source C sorts Z before a');
-	is(target($value), 'f', 'LOCALE-06.default@aligned matching locales store the same result');
-	is($sub->safe_psql('english', $value), 't', 'LOCALE-06.default@english English sorts a before Z');
-	my $report = "\\set table public.ranks\n\\i tools/schema.sql";
+	for my $case (['default', 'ranks'], ['implicit', 'implicit_ranks'])
+	{
+		my ($key, $table) = @$case;
+		my $id = "LOCALE-06.$key";
+		my $value = "SELECT hit FROM $table WHERE id=1";
+		is(publish($value), 'f', "$id\@source C sorts Z before a");
+		is(target($value), 'f', "$id\@aligned matching locales store the same result");
+		is($sub->safe_psql('english', $value), 't', "$id\@english English sorts a before Z");
+		my $report = "\\set table public.$table\n\\i tools/schema.sql";
+		my $source = publish($report);
+		my $other = $sub->safe_psql('english', $report);
+		is(target($report), $source, "$id\@match matching locales give identical reports");
+		like($other, qr/collation \\"default\\".*locale\\": \\"en_US/,
+			"$id\@locale the report names the database locale used by the comparison");
+		isnt($other, $source, "$id\@report the generation expression alone exposes the mismatch");
+	}
 	my $control = "\\set table public.words\n\\i tools/schema.sql";
-	my $source = publish($report);
-	my $other = $sub->safe_psql('english', $report);
-	is(target($report), $source, 'LOCALE-06.default@match matching locales give identical reports');
 	isnt($sub->safe_psql('english', $control), publish($control),
 		'LOCALE-06.default@column a text column exposes the locale mismatch');
-	like($other, qr/collation \\"default\\".*locale\\": \\"en_US/,
-		'LOCALE-06.default@locale the report names the database locale used by the comparison');
-	isnt($other, $source, 'LOCALE-06.default@report the generation expression alone exposes the mismatch');
+	my $integer = "\\set table public.quantities\n\\i tools/schema.sql";
+	is($sub->safe_psql('english', $integer), publish($integer),
+		'LOCALE-06.default@integer integer comparisons are independent of the database locale');
 	my $fixed = "\\set table public.fixed_ranks\n\\i tools/schema.sql";
 	is($sub->safe_psql('english', $fixed), publish($fixed),
 		'LOCALE-06.default@fixed explicit C ordering agrees across database locales');

@@ -182,10 +182,12 @@ CROSS JOIN LATERAL (
         UNION ALL
         SELECT refobjid FROM expression_deps WHERE refclassid = 'pg_collation'::regclass
         UNION ALL
-        -- pg_depend omits the pinned database default. In PostgreSQL 19,
-        -- collOid identifies an explicit COLLATE in the stored expression.
+        -- pg_depend omits the pinned database default. In PostgreSQL 19
+        -- check explicit COLLATE and operators with a noncollatable result.
+        -- Text concatenation can carry the default into a COLLATE "C" comparison.
         SELECT '"default"'::regcollation::oid FROM expressions
         WHERE strpos(expr, format(' :collOid %s ', '"default"'::regcollation::oid)) > 0
+           OR strpos(expr, format(' :opcollid 0 :inputcollid %s ', '"default"'::regcollation::oid)) > 0
         UNION ALL
         -- PostgreSQL stores a top-level index key COLLATE separately.
         SELECT unnest(indcollation) FROM pg_index WHERE indrelid = c.oid
