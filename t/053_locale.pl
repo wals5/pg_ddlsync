@@ -279,6 +279,31 @@ CREATE INDEX rank_text ON rank_keys ((id::text COLLATE "default"));
 SELECT ddlsync.register_table('rank_keys');
 CREATE TABLE words(id int PRIMARY KEY, label text);
 SELECT ddlsync.register_table('words')};
+	# The outer equality on LEAST/GREATEST uses C. Only the choice of
+	# the winning string can expose the database default.
+	my @comparisons = (
+		['any', q{%s < ANY (ARRAY['1Z','1A'])}],
+		['all', q{%s < ALL (ARRAY['1Z','1z'])}],
+		['row', q{(id, %s) < (id, '1Z')}],
+		['least', q{least(%s, '1Z') COLLATE "C" = '1a'}],
+		['greatest', q{greatest(%s, '1Z') COLLATE "C" = '1Z'}]);
+	my @cases = (['default', 'ranks'], ['implicit', 'implicit_ranks']);
+	for my $case (@comparisons)
+	{
+		my ($key, $comparison) = @$case;
+		push @cases, [$key, "ranks_$key"];
+		for my $fixed ('', 'fixed_')
+		{
+			my $name = "${fixed}ranks_$key";
+			my $left = q{(id::text || 'a')};
+			$left .= ' COLLATE "C"' if $fixed;
+			my $expr = sprintf($comparison, $left);
+			$setup .= qq{;
+CREATE TABLE $name(id int PRIMARY KEY, hit boolean GENERATED ALWAYS AS ($expr) STORED);
+SELECT ddlsync.register_table('$name');
+INSERT INTO $name(id) VALUES (1)};
+		}
+	}
 	publish("$setup; INSERT INTO payments VALUES (10)");
 	check_payment($sub, 'regional', 10);
 	target("CREATE DATABASE english TEMPLATE template0 LOCALE 'en_US.UTF-8'");
@@ -287,7 +312,7 @@ CREATE EXTENSION pg_ddlsync;
 CREATE PUBLICATION p_biz FOR ALL TABLES;
 SET pg_ddlsync.require_ready_slot = off;
 } . $setup);
-	for my $case (['default', 'ranks'], ['implicit', 'implicit_ranks'])
+	for my $case (@cases)
 	{
 		my ($key, $table) = @$case;
 		my $id = "LOCALE-06.$key";
@@ -302,6 +327,18 @@ SET pg_ddlsync.require_ready_slot = off;
 		like($other, qr/collation \\"default\\".*locale\\": \\"en_US/,
 			"$id\@locale the report names the database locale used by the comparison");
 		isnt($other, $source, "$id\@report the generation expression alone exposes the mismatch");
+	}
+	for my $case (@comparisons)
+	{
+		my $key = $case->[0];
+		my $id = "LOCALE-06.$key";
+		my $table = "fixed_ranks_$key";
+		my $query = "SELECT hit FROM $table WHERE id=1";
+		is_deeply([publish($query), $sub->safe_psql('english', $query)], ['f', 'f'],
+			"$id\@value fixed C comparison sorts Z before a on both nodes");
+		my $report = "\\set table public.$table\n\\i tools/schema.sql";
+		is($sub->safe_psql('english', $report), publish($report),
+			"$id\@fixed fixed C comparison gives matching reports");
 	}
 	my $control = "\\set table public.words\n\\i tools/schema.sql";
 	isnt($sub->safe_psql('english', $control), publish($control),

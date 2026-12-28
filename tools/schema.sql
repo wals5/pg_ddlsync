@@ -188,6 +188,12 @@ CROSS JOIN LATERAL (
         SELECT '"default"'::regcollation::oid FROM expressions
         WHERE strpos(expr, format(' :collOid %s ', '"default"'::regcollation::oid)) > 0
            OR strpos(expr, format(' :opcollid 0 :inputcollid %s ', '"default"'::regcollation::oid)) > 0
+           -- ANY/ALL and LEAST/GREATEST also compare their inputs.
+           OR expr COLLATE "C" ~ format(' :(useOr (true|false)|minmaxcollid [0-9]+) :inputcollid %s ',
+                                        '"default"'::regcollation::oid)
+           -- A row comparison has one input collation per pair of fields.
+           OR expr COLLATE "C" ~ format(' :inputcollids [(]o( [0-9]+)* %s[ )]',
+                                        '"default"'::regcollation::oid)
         UNION ALL
         -- PostgreSQL stores a top-level index key COLLATE separately.
         SELECT unnest(indcollation) FROM pg_index WHERE indrelid = c.oid
