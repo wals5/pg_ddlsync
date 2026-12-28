@@ -177,6 +177,40 @@ is(target($schema), source($schema), 'REF-11.rebuild@definition both types and p
 is(target('TABLE edges ORDER BY id'), "1|alpha|beta|9\n2|alpha|beta|9",
 	'REF-11.rebuild@rows both rows fall outside the unique predicate');
 
+# Both container functions use the local OID of each regclass value.
+for my $kind (qw(array record))
+{
+	my ($ref, $key) = $kind eq 'array' ? ('ARRAY[r]', 'ARRAY[id]') : ('ROW(r)', 'ROW(id)');
+	for my $variant (qw(plain extended))
+	{
+		my $case = "REF-18.$kind-$variant";
+		my $table = "items_${kind}_$variant";
+		my ($fn, $seed, $type) = $variant eq 'plain'
+			? ("hash_$kind", '', 'int')
+			: ("hash_${kind}_extended", ', 42', 'bigint');
+		migrate(qq{
+CREATE TABLE $table(id int PRIMARY KEY, r regclass);
+SELECT ddlsync.register_table('$table');
+INSERT INTO $table VALUES (1,'alpha')});
+		my $probe = "SELECT $fn($ref$seed) FROM $table";
+		isnt(source($probe), target($probe), "$case\@local");
+		my $state = "SELECT count(*) FROM pg_attribute WHERE attrelid='$table'::regclass AND attname='bad'";
+		rejected("$kind-$variant",
+			"ALTER TABLE $table ADD bad $type GENERATED ALWAYS AS ($fn($ref$seed)) STORED",
+			$state, 'REF-18');
+
+		my $expr = "$fn($key$seed)";
+		migrate(qq{
+ALTER TABLE $table ADD bucket $type GENERATED ALWAYS AS ($expr) STORED;
+INSERT INTO $table(id,r) VALUES (2,'beta')}, "$case\@applied");
+		is(target($state), '0', "$case\@absent");
+		my $want = source("SELECT id,r,$expr FROM (VALUES (1,'alpha'),(2,'beta')) v(id,r) ORDER BY id");
+		my $rows = "SELECT id,r,bucket FROM $table ORDER BY id";
+		is(source($rows), $want, "$case\@rows-pub");
+		is(target($rows), $want, "$case\@rows-sub");
+	}
+}
+
 $sub->stop;
 $pub->stop;
 done_testing();
