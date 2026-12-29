@@ -512,6 +512,19 @@ bad_pub:
  * Registry (ddlsync.managed_tables) & Subscription Helpers
  * -------------------------------------------------------------------------
  */
+/*
+ * Coordinate publication changes with registration and stored additions.
+ * Use the extension object, separate from the registry table. Core locks
+ * the registry as an automatic publication exclusion, and a concurrent
+ * DROP can delete a registry row while we wait for the dropped table.
+ */
+static void
+lock_publication_change(LOCKMODE mode)
+{
+	LockDatabaseObject(ExtensionRelationId, get_extension_oid("pg_ddlsync", false),
+					   0, mode);
+}
+
 static List *
 read_managed_relids(Oid registry)
 {
@@ -2092,6 +2105,47 @@ malformed:
 }
 
 /*
+ * PostgreSQL checks this on the first UPDATE or DELETE. Use the same
+ * publication descriptor so FULL, key columns and INCLUDE follow core.
+ * On a relay, several events can implement one ALTER. An intermediate
+ * key can still change before commit.
+ */
+static List *pending_replica_keys;
+
+static void
+check_replica_key(Oid relid, bool defer)
+{
+	Relation	rel = try_table_open(relid, AccessShareLock);
+	TupleConstr *constr;
+	PublicationDesc desc;
+
+	if (!rel)
+		return;
+	constr = RelationGetDescr(rel)->constr;
+	if (constr && (constr->has_generated_stored || constr->has_generated_virtual))
+	{
+		RelationBuildPublicationDesc(rel, &desc);
+		if (!desc.gencols_valid_for_update || !desc.gencols_valid_for_delete)
+		{
+			MemoryContext old;
+
+			if (!defer)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("replica identity of table \"%s.%s\" contains an unpublished generated column",
+								get_namespace_name(RelationGetNamespace(rel)), RelationGetRelationName(rel)),
+						 errhint("Use a primary key or replica identity index on ordinary columns for UPDATE and DELETE.")));
+
+			old = MemoryContextSwitchTo(TopTransactionContext);
+			pending_replica_keys = list_append_unique_oid(pending_replica_keys, relid);
+			MemoryContextSwitchTo(old);
+		}
+	}
+	/* A concurrent key change must see the new publication membership. */
+	table_close(rel, NoLock);
+}
+
+/*
  * Subscribers create the same generated columns and compute them locally.
  * Sending stored values as well would stop native apply on the first write.
  */
@@ -2182,6 +2236,8 @@ relation_pubnames(Oid relid, bool validate)
 		if (strcmp(name, DDLSYNC_PUBLICATION) != 0)
 			names = lappend(names, name);
 	}
+	if (validate && names)
+		check_replica_key(relid, MyLogicalRepWorker != NULL);
 	return names;
 }
 
@@ -2213,18 +2269,6 @@ managed_publication_members(Oid registry, Publication *pub, bool include_implici
 		}
 	}
 	return members;
-}
-
-/* Only stored generated columns need checking on implicit members. */
-static void
-check_publication_tables(const char *pubname, Oid registry)
-{
-	Publication *pub = GetPublicationByName(pubname, false);
-	bool		stored = pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
-	ListCell   *lc;
-
-	foreach(lc, managed_publication_members(registry, pub, stored))
-		check_publication_member(lfirst_oid(lc), pub);
 }
 
 /*
@@ -2959,7 +3003,7 @@ lock_replay_target(Oid registry, const DDLEvent *event, LOCKMODE lockmode)
  * table lock before commit. STORED is still an inline constraint here.
  */
 static void
-lock_stored_addition(Oid registry, AlterTableStmt *alter)
+lock_stored_addition(AlterTableStmt *alter)
 {
 	if (alter->objtype != OBJECT_TABLE)
 		return;
@@ -2976,7 +3020,7 @@ lock_stored_addition(Oid registry, AlterTableStmt *alter)
 			if (constraint->contype == CONSTR_GENERATED &&
 				constraint->generated_kind == ATTRIBUTE_GENERATED_STORED)
 			{
-				LockRelationOid(registry, RowExclusiveLock);
+				lock_publication_change(RowExclusiveLock);
 				return;
 			}
 		}
@@ -3072,7 +3116,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			table_close(subrel, NoLock);
 		}
 
-		LockRelationOid(registry, RowExclusiveLock);
+		lock_publication_change(RowExclusiveLock);
 		forward_pubs = relation_pubnames(relid, true);
 		if (needs_mapping)
 		{
@@ -3128,7 +3172,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		raw = linitial_node(RawStmt, stmts);
 		if (IsA(raw->stmt, AlterTableStmt))
-			lock_stored_addition(registry, castNode(AlterTableStmt, raw->stmt));
+			lock_stored_addition(castNode(AlterTableStmt, raw->stmt));
 		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
@@ -3728,7 +3772,7 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot call %s on a subscriber database", fnname)));
 
-	LockRelationOid(registry, RowExclusiveLock);
+	lock_publication_change(RowExclusiveLock);
 
 	/*
 	 * RENAME SCHEMA locks the namespace, not its tables. Lock it before
@@ -4736,7 +4780,8 @@ finish_alter_table(DDLCommand *command)
 	SysScanDesc scan;
 	HeapTuple	tup;
 
-	if (desc->constr && desc->constr->has_generated_stored)
+	if (desc->constr &&
+		(desc->constr->has_generated_stored || desc->constr->has_generated_virtual))
 		(void) relation_pubnames(relid, true);
 
 	check_column_rewrites(rel, pre->desc);
@@ -5211,6 +5256,18 @@ migration_subxact(SubXactEvent event, SubTransactionId subid,
 static void
 migration_xact(XactEvent event, void *arg)
 {
+	if (event == XACT_EVENT_PRE_COMMIT)
+	{
+		foreach_oid(relid, pending_replica_keys)
+		{
+			if (is_managed_relid(ddlsync_registry_oid(), relid))
+				check_replica_key(relid, false);
+		}
+	}
+	else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+			 event == XACT_EVENT_PREPARE)
+		pending_replica_keys = NIL;
+
 	if (!pending_routes)
 		return;
 
@@ -5359,7 +5416,7 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 	LOCKMODE	mode = AlterTableGetLockLevel(alter->cmds);
 	Oid			relid;
 
-	lock_stored_addition(cmd->registry, alter);
+	lock_stored_addition(alter);
 	relid = alter->objtype == OBJECT_INDEX
 		? lock_ddl_target(alter->relation, true, mode, false)
 		: AlterTableLookupRelation(alter, mode);
@@ -5489,7 +5546,7 @@ remember_publication_routes(DDLCommand *cmd, List *publications)
 {
 	ListCell   *lc;
 
-	LockRelationOid(cmd->registry, ShareRowExclusiveLock);
+	lock_publication_change(ShareRowExclusiveLock);
 	if (list_length(publications) == 1)
 	{
 		Publication *pub = GetPublicationByName(linitial(publications), false);
@@ -5960,13 +6017,6 @@ check_schema_move(DDLCommand *cmd, AlterObjectSchemaStmt *stmt)
 	}
 }
 
-static void
-finish_publication(DDLCommand *cmd)
-{
-	check_core_objects(cmd->channel, cmd->registry);
-	check_publication_tables(cmd->publication, cmd->registry);
-}
-
 static bool
 includes_publication_schema(List *objects)
 {
@@ -5980,28 +6030,62 @@ includes_publication_schema(List *objects)
 }
 
 static void
+finish_publication(DDLCommand *cmd)
+{
+	Publication *pub = GetPublicationByName(cmd->publication, false);
+	AlterPublicationStmt *alter = IsA(cmd->stmt, AlterPublicationStmt)
+		? castNode(AlterPublicationStmt, cmd->stmt) : NULL;
+	bool		keys = (!alter || !alter->options || find_defelem(alter->options, "publish")) &&
+		(pub->pubactions.pubupdate || pub->pubactions.pubdelete);
+	bool		implicit = keys || pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
+	List	   *members = NIL;
+
+	check_core_objects(cmd->channel, cmd->registry);
+
+	/* Core already holds the explicit targets. Leave existing members alone. */
+	if (alter && alter->action == AP_AddObjects && alter->pubobjects &&
+		!includes_publication_schema(alter->pubobjects))
+	{
+		foreach_node(PublicationObjSpec, spec, alter->pubobjects)
+		{
+			Oid			relid = RangeVarGetRelid(spec->pubtable->relation, NoLock, false);
+
+			if (is_managed_relid(cmd->registry, relid))
+				members = lappend_oid(members, relid);
+		}
+	}
+	else
+		members = managed_publication_members(cmd->registry, pub, implicit);
+	foreach_oid(relid, members)
+	{
+		check_publication_member(relid, pub);
+		if (keys)
+			check_replica_key(relid, false);
+	}
+}
+
+static void
 prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 					List **objects, List *options)
 {
 	DefElem    *gencols = find_defelem(options, "publish_generated_columns");
 	bool		stored = gencols && gencols->arg &&
 		pg_strcasecmp(defGetString(gencols), "stored") == 0;
-	bool		lock_registry;
+	bool		serialize;
 
 	/*
-	 * Core locks explicit tables. Enabling stored values or adding implicit
-	 * members can bypass those locks. Serialize with registration and
-	 * ADD COLUMN STORED before core takes any table locks. A schema added
-	 * by ALTER can inherit an option changed during the publication lock wait.
+	 * Core locks explicit tables. Serialize implicit membership and
+	 * publication options with registration before taking table locks.
+	 * SET and DROP membership already serialize route changes.
 	 */
 	if (IsA(cmd->stmt, CreatePublicationStmt))
-		lock_registry = stored && (all_tables || includes_publication_schema(*objects));
+		serialize = includes_publication_schema(*objects);
 	else
-		lock_registry = stored ||
+		serialize = stored || find_defelem(options, "publish") ||
 			(castNode(AlterPublicationStmt, cmd->stmt)->action == AP_AddObjects &&
 			 includes_publication_schema(*objects));
-	if (lock_registry)
-		LockRelationOid(cmd->registry, ShareLock);
+	if (all_tables || serialize)
+		lock_publication_change(ShareLock);
 
 	if (all_tables)
 	{

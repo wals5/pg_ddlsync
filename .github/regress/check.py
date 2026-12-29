@@ -1,6 +1,6 @@
 """Compare upstream table DDL syntax with the SQL exercised by make check."""
 
-from itertools import combinations, permutations, product
+from itertools import permutations, product
 import os
 import re
 import subprocess
@@ -83,6 +83,7 @@ def collect(files, parsed, builtins, names):
         for stmt in parsed[query].split(";"):
             order = []
             variants = []
+            targets = []
             for key, item in re.findall(r"(\w+)=([^\s]+)", stmt):
                 if key in names:
                     item = names[key][int(item)]
@@ -91,6 +92,9 @@ def collect(files, parsed, builtins, names):
                     variants.append(item)
                 if key == "variant" and variants:
                     variants[-1] = item
+                if key == "target":
+                    targets.append(item)
+                    continue
                 if key == "type":
                     item, _, dimensions = item.rpartition(":")
                     if item not in builtins:
@@ -108,6 +112,10 @@ def collect(files, parsed, builtins, names):
                     probe = re.match(r"ALTER TABLE rw_([a-z_]+) ", query)
                     if probe:
                         shapes["rewrite"][probe[1]] = tuple(order)
+                if source == "101_ordered_pairs_pub.log":
+                    probe = re.match(r"ALTER TABLE (pair|same)_([a-z]+)_([a-z]+) ", query)
+                    if probe:
+                        shapes["pairs"][probe.groups()] = tuple(zip(variants, targets, strict=True))
                 if order != variants:
                     shapes["variant_order"].setdefault(tuple(variants), source)
     print(f"  {len(files)} distinct candidate statements, {skipped} unparseable")
@@ -169,14 +177,28 @@ def compare_rewrites(observed, types):
             failed += 1
     print(f"PG rewrite orders in publisher probes: {len(expected)-failed}/{len(expected)}")
 
-    # Other actions can share state with TYPE without requesting a rewrite.
-    # This second inventory counts ordered subsequences in longer ALTERs too.
-    pairs = {pair for pair in product(synced, repeat=2) if "AT_AlterColumnType" in pair}
-    present = {pair for order in observed["ordered"] for pair in combinations(order, 2)}
-    print(f"TYPE pairs in logged SQL: {len(pairs & present)}/{len(pairs)}")
-    for pair in sorted(pairs - present):
-        print(f"  missing {pair}")
-    return bool(failed or pairs - present)
+    # AT_ColumnDefault uses different passes for SET and DROP. Require
+    # exactly two actions and their targets in the named publisher test.
+    variants = (synced - {"AT_ColumnDefault", "AT_AlterColumnType"}) | {
+        "set_default", "drop_default", "type"}
+    for kind in ("pair", "same"):
+        actions = variants if kind == "pair" else variants - {"AT_ReplicaIdentity"}
+        missing = 0
+        for order in sorted(product(actions, repeat=2)):
+            names = tuple("altercolumntype" if v == "type" else
+                          v.removeprefix("AT_").replace("_", "").lower() for v in order)
+            key = (kind, *names)
+            cols = "xy" if kind == "pair" else "xx"
+            expected = tuple((v, "table" if v == "AT_ReplicaIdentity" else col)
+                             for v, col in zip(order, cols))
+            actual = observed["pairs"].get(key)
+            if actual != expected:
+                print(f"  {'_'.join(key)} expected {expected}, got {actual}")
+                missing += 1
+        count = len(actions) ** 2
+        print(f"Exact {kind} orders and targets in publisher probes: {count-missing}/{count}")
+        failed += missing
+    return bool(failed)
 
 
 def compare(work):

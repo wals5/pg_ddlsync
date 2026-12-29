@@ -43,6 +43,20 @@ ddl_shapes(PG_FUNCTION_ARGS)
 				continue;
 			foreach_node(AlterTableCmd, cmd, alter->cmds)
 			{
+				const char *target = cmd->name;
+
+				/* PAIR probes name each CHECK after the column it uses. */
+				if (cmd->subtype == AT_AddColumn)
+					target = castNode(ColumnDef, cmd->def)->colname;
+				else if (cmd->subtype == AT_AddConstraint)
+					target = castNode(Constraint, cmd->def)->conname;
+				if (cmd->subtype == AT_ReplicaIdentity)
+					appendStringInfoString(&out, " target=table");
+				else if (target && (strcmp(target, "x") == 0 || strcmp(target, "ck_x") == 0))
+					appendStringInfoString(&out, " target=x");
+				else if (target && (strcmp(target, "y") == 0 || strcmp(target, "ck_y") == 0))
+					appendStringInfoString(&out, " target=y");
+
 				appendStringInfo(&out, " %s=%d",
 								 alter->objtype == OBJECT_TABLE ? "alter" : "index_alter",
 								 cmd->subtype);
