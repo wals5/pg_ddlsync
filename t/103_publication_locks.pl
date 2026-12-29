@@ -47,6 +47,35 @@ WHERE p.pubname='$name' AND p.puballtables AND pr.prrelid IN
 ('ddlsync.ddl_channel'::regclass,'ddlsync.managed_tables'::regclass)}),
 		2, "CON-16.$name\@exclusions");
 }
+
+# A publisher changing membership or options can wait for a table
+# that is itself going away. DROP must still be able to remove its row.
+sql(q{
+DROP PUBLICATION firstpub, secondpub;
+CREATE PUBLICATION p FOR ALL TABLES WITH (publish='insert');
+CREATE TABLE added(id int PRIMARY KEY);
+CREATE TABLE extra(id int PRIMARY KEY);
+SET pg_ddlsync.require_ready_slot=off;
+SELECT ddlsync.register_table('added')});
+for my $op (qw(option membership))
+{
+	my $id = "CON-17.$op";
+	sql(q{
+CREATE TABLE orders(id int PRIMARY KEY, qty int);
+SET pg_ddlsync.require_ready_slot=off;
+SELECT ddlsync.register_table('orders')});
+	$holder->query_safe('BEGIN; ALTER TABLE orders ALTER qty SET DEFAULT 1');
+	my $sql = $op eq 'option' ? "SET (publish='insert,update')" : 'SET ALL TABLES';
+	my $waiting = start_waiter($id, "ALTER PUBLICATION p $sql");
+	$holder->query('DROP TABLE orders');
+	my $status = $holder->query(q{\echo :SQLSTATE :LAST_ERROR_MESSAGE});
+	$holder->query('COMMIT');
+	like($status, qr/^00000\s*$/, "$id\@drop");
+	finish_waiter($id, $waiting);
+	is(sql(q{SELECT pubupdate, to_regclass('orders') IS NULL,
+  (SELECT count(*) FROM ddlsync.managed_tables) FROM pg_publication WHERE pubname='p'}),
+		't|t|1', "$id\@catalog");
+}
 $holder->quit;
 $pub->stop;
 done_testing();

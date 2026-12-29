@@ -512,6 +512,19 @@ bad_pub:
  * Registry (ddlsync.managed_tables) & Subscription Helpers
  * -------------------------------------------------------------------------
  */
+/*
+ * Coordinate publication changes with registration and stored additions.
+ * Use the extension object, separate from the registry table. Core locks
+ * the registry as an automatic publication exclusion, and a concurrent
+ * DROP can delete a registry row while we wait for the dropped table.
+ */
+static void
+lock_publication_change(LOCKMODE mode)
+{
+	LockDatabaseObject(ExtensionRelationId, get_extension_oid("pg_ddlsync", false),
+					   0, mode);
+}
+
 static List *
 read_managed_relids(Oid registry)
 {
@@ -2990,7 +3003,7 @@ lock_replay_target(Oid registry, const DDLEvent *event, LOCKMODE lockmode)
  * table lock before commit. STORED is still an inline constraint here.
  */
 static void
-lock_stored_addition(Oid registry, AlterTableStmt *alter)
+lock_stored_addition(AlterTableStmt *alter)
 {
 	if (alter->objtype != OBJECT_TABLE)
 		return;
@@ -3007,7 +3020,7 @@ lock_stored_addition(Oid registry, AlterTableStmt *alter)
 			if (constraint->contype == CONSTR_GENERATED &&
 				constraint->generated_kind == ATTRIBUTE_GENERATED_STORED)
 			{
-				LockRelationOid(registry, RowExclusiveLock);
+				lock_publication_change(RowExclusiveLock);
 				return;
 			}
 		}
@@ -3103,7 +3116,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			table_close(subrel, NoLock);
 		}
 
-		LockRelationOid(registry, RowExclusiveLock);
+		lock_publication_change(RowExclusiveLock);
 		forward_pubs = relation_pubnames(relid, true);
 		if (needs_mapping)
 		{
@@ -3159,7 +3172,7 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		raw = linitial_node(RawStmt, stmts);
 		if (IsA(raw->stmt, AlterTableStmt))
-			lock_stored_addition(registry, castNode(AlterTableStmt, raw->stmt));
+			lock_stored_addition(castNode(AlterTableStmt, raw->stmt));
 		relid = lock_replay_target(registry, event, replay_heap_lockmode(raw->stmt));
 		forward_pubs = relation_pubnames(relid, false);
 		if (IsA(raw->stmt, AlterTableStmt))
@@ -3759,7 +3772,7 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("cannot call %s on a subscriber database", fnname)));
 
-	LockRelationOid(registry, RowExclusiveLock);
+	lock_publication_change(RowExclusiveLock);
 
 	/*
 	 * RENAME SCHEMA locks the namespace, not its tables. Lock it before
@@ -5403,7 +5416,7 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 	LOCKMODE	mode = AlterTableGetLockLevel(alter->cmds);
 	Oid			relid;
 
-	lock_stored_addition(cmd->registry, alter);
+	lock_stored_addition(alter);
 	relid = alter->objtype == OBJECT_INDEX
 		? lock_ddl_target(alter->relation, true, mode, false)
 		: AlterTableLookupRelation(alter, mode);
@@ -5533,7 +5546,7 @@ remember_publication_routes(DDLCommand *cmd, List *publications)
 {
 	ListCell   *lc;
 
-	LockRelationOid(cmd->registry, ShareRowExclusiveLock);
+	lock_publication_change(ShareRowExclusiveLock);
 	if (list_length(publications) == 1)
 	{
 		Publication *pub = GetPublicationByName(linitial(publications), false);
@@ -6042,24 +6055,21 @@ prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 	DefElem    *gencols = find_defelem(options, "publish_generated_columns");
 	bool		stored = gencols && gencols->arg &&
 		pg_strcasecmp(defGetString(gencols), "stored") == 0;
-	bool		lock_registry;
+	bool		serialize;
 
 	/*
 	 * Core locks explicit tables. Serialize implicit membership and
 	 * publication options with registration before taking table locks.
-	 * SET and DROP membership already lock the registry for route checks.
+	 * SET and DROP membership already serialize route changes.
 	 */
 	if (IsA(cmd->stmt, CreatePublicationStmt))
-		lock_registry = includes_publication_schema(*objects);
+		serialize = includes_publication_schema(*objects);
 	else
-		lock_registry = stored || find_defelem(options, "publish") ||
+		serialize = stored || find_defelem(options, "publish") ||
 			(castNode(AlterPublicationStmt, cmd->stmt)->action == AP_AddObjects &&
 			 includes_publication_schema(*objects));
-	/* Core also locks the two automatic exclusions in OpenTableList. */
-	if (all_tables)
-		LockRelationOid(cmd->registry, ShareRowExclusiveLock);
-	else if (lock_registry)
-		LockRelationOid(cmd->registry, ShareLock);
+	if (all_tables || serialize)
+		lock_publication_change(ShareLock);
 
 	if (all_tables)
 	{
