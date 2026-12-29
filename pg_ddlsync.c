@@ -2092,6 +2092,47 @@ malformed:
 }
 
 /*
+ * PostgreSQL checks this on the first UPDATE or DELETE. Use the same
+ * publication descriptor so FULL, key columns and INCLUDE follow core.
+ * On a relay, several events can implement one ALTER. An intermediate
+ * key can still change before commit.
+ */
+static List *pending_replica_keys;
+
+static void
+check_replica_key(Oid relid, bool defer)
+{
+	Relation	rel = try_table_open(relid, AccessShareLock);
+	TupleConstr *constr;
+	PublicationDesc desc;
+
+	if (!rel)
+		return;
+	constr = RelationGetDescr(rel)->constr;
+	if (constr && (constr->has_generated_stored || constr->has_generated_virtual))
+	{
+		RelationBuildPublicationDesc(rel, &desc);
+		if (!desc.gencols_valid_for_update || !desc.gencols_valid_for_delete)
+		{
+			MemoryContext old;
+
+			if (!defer)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("replica identity of table \"%s.%s\" contains an unpublished generated column",
+								get_namespace_name(RelationGetNamespace(rel)), RelationGetRelationName(rel)),
+						 errhint("Use a primary key or replica identity index on ordinary columns for UPDATE and DELETE.")));
+
+			old = MemoryContextSwitchTo(TopTransactionContext);
+			pending_replica_keys = list_append_unique_oid(pending_replica_keys, relid);
+			MemoryContextSwitchTo(old);
+		}
+	}
+	/* A concurrent key change must see the new publication membership. */
+	table_close(rel, NoLock);
+}
+
+/*
  * Subscribers create the same generated columns and compute them locally.
  * Sending stored values as well would stop native apply on the first write.
  */
@@ -2182,6 +2223,8 @@ relation_pubnames(Oid relid, bool validate)
 		if (strcmp(name, DDLSYNC_PUBLICATION) != 0)
 			names = lappend(names, name);
 	}
+	if (validate && names)
+		check_replica_key(relid, MyLogicalRepWorker != NULL);
 	return names;
 }
 
@@ -2213,18 +2256,6 @@ managed_publication_members(Oid registry, Publication *pub, bool include_implici
 		}
 	}
 	return members;
-}
-
-/* Only stored generated columns need checking on implicit members. */
-static void
-check_publication_tables(const char *pubname, Oid registry)
-{
-	Publication *pub = GetPublicationByName(pubname, false);
-	bool		stored = pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
-	ListCell   *lc;
-
-	foreach(lc, managed_publication_members(registry, pub, stored))
-		check_publication_member(lfirst_oid(lc), pub);
 }
 
 /*
@@ -4736,7 +4767,8 @@ finish_alter_table(DDLCommand *command)
 	SysScanDesc scan;
 	HeapTuple	tup;
 
-	if (desc->constr && desc->constr->has_generated_stored)
+	if (desc->constr &&
+		(desc->constr->has_generated_stored || desc->constr->has_generated_virtual))
 		(void) relation_pubnames(relid, true);
 
 	check_column_rewrites(rel, pre->desc);
@@ -5211,6 +5243,18 @@ migration_subxact(SubXactEvent event, SubTransactionId subid,
 static void
 migration_xact(XactEvent event, void *arg)
 {
+	if (event == XACT_EVENT_PRE_COMMIT)
+	{
+		foreach_oid(relid, pending_replica_keys)
+		{
+			if (is_managed_relid(ddlsync_registry_oid(), relid))
+				check_replica_key(relid, false);
+		}
+	}
+	else if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+			 event == XACT_EVENT_PREPARE)
+		pending_replica_keys = NIL;
+
 	if (!pending_routes)
 		return;
 
@@ -5963,8 +6007,20 @@ check_schema_move(DDLCommand *cmd, AlterObjectSchemaStmt *stmt)
 static void
 finish_publication(DDLCommand *cmd)
 {
+	Publication *pub = GetPublicationByName(cmd->publication, false);
+	List	   *options = IsA(cmd->stmt, AlterPublicationStmt)
+		? castNode(AlterPublicationStmt, cmd->stmt)->options : NIL;
+	bool		keys = (!options || find_defelem(options, "publish")) &&
+		(pub->pubactions.pubupdate || pub->pubactions.pubdelete);
+	bool		implicit = keys || pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
+
 	check_core_objects(cmd->channel, cmd->registry);
-	check_publication_tables(cmd->publication, cmd->registry);
+	foreach_oid(relid, managed_publication_members(cmd->registry, pub, implicit))
+	{
+		check_publication_member(relid, pub);
+		if (keys)
+			check_replica_key(relid, false);
+	}
 }
 
 static bool
@@ -5989,15 +6045,14 @@ prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 	bool		lock_registry;
 
 	/*
-	 * Core locks explicit tables. Enabling stored values or adding implicit
-	 * members can bypass those locks. Serialize with registration and
-	 * ADD COLUMN STORED before core takes any table locks. A schema added
-	 * by ALTER can inherit an option changed during the publication lock wait.
+	 * Core locks explicit tables. Serialize implicit membership and
+	 * publication options with registration before taking table locks.
+	 * SET and DROP membership already lock the registry for route checks.
 	 */
 	if (IsA(cmd->stmt, CreatePublicationStmt))
-		lock_registry = stored && (all_tables || includes_publication_schema(*objects));
+		lock_registry = all_tables || includes_publication_schema(*objects);
 	else
-		lock_registry = stored ||
+		lock_registry = stored || find_defelem(options, "publish") ||
 			(castNode(AlterPublicationStmt, cmd->stmt)->action == AP_AddObjects &&
 			 includes_publication_schema(*objects));
 	if (lock_registry)

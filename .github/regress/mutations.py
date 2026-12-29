@@ -53,6 +53,9 @@ MUTATIONS = [
     ("097", "MIX-24.add-first@columns-c", C,
      "reset_defaults = lappend(reset_defaults, cname);",
      "reset_defaults = list_make1(cname);"),
+    ("102", "MIX-30.stop@events", C,
+     "pending_replica_keys = list_append_unique_oid(pending_replica_keys, relid);",
+     "(void) 0;"),
 ]
 
 
