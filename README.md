@@ -296,6 +296,8 @@ When a column expression names an index on its own table, create the index befor
 
 Use separate statements in one transaction to drop and recreate the same column name, or to add a column and then alter its default or nullability. Combining these actions on the same column in one `ALTER TABLE` is rejected. For a single backfill, `ADD COLUMN qty integer NOT NULL DEFAULT 4` works directly.
 
+Specify `REPLICA IDENTITY` once per statement. Split repeated changes to the same column's type, nullability, generation expression or identity definition into separate statements. PostgreSQL can reorder these operations internally. For example, even if `ADD IDENTITY` appears first in the SQL, PostgreSQL runs `DROP IDENTITY` first. pg_ddlsync rejects that pair on the same column.
+
 Use one pair of brackets for array columns, such as `integer[]`. PostgreSQL still accepts multidimensional values. Registration and migrations reject declarations like `integer[][]`. Arrays inferred by `LIKE` or `CREATE TABLE AS` can have zero declared dimensions and need an explicit declaration before registration. Check the [schema report](docs/operations.md#compare-definitions) and use the actual element type, for example `ALTER TABLE orders ALTER COLUMN cells TYPE integer[]`.
 
 On a registered table with existing rows, `ADD COLUMN` backfills and implicit `ALTER COLUMN ... TYPE` conversions must be immutable. Both nodes evaluate these expressions independently. For example, `DEFAULT now()` can produce different timestamps, and converting `date` to `timestamptz` depends on the session time zone. The check includes defaults inherited from domains.
