@@ -138,6 +138,17 @@ sub exercise
 	$pg->query_safe("$create; $cx$cy$seed", verbose => 0);
 	$a->query_safe("$create; SELECT ddlsync.register_table('$table'); $cx$cy$seed", verbose => 0);
 
+	# A CHECK name alone does not prove which column the fixture uses.
+	my $checks = qq{
+SELECT c.conname, a.attname, c.convalidated
+FROM pg_constraint c LEFT JOIN pg_attribute a
+  ON a.attrelid=c.conrelid AND c.conkey=ARRAY[a.attnum]
+WHERE c.conrelid='$table'::regclass AND c.contype='c' ORDER BY c.conname};
+	my @initial;
+	push @initial, 'ck_x|x|f' if $cx;
+	push @initial, 'ck_y|y|f' if $cy;
+	is($pg->query_safe($checks, verbose => 0), join("\n", @initial), "$id\@checks-before");
+
 	my $reject = $expected =~ s/\*$//;
 	my $native = $expected eq 'ok' ? '00000' : $expected;
 	my $target = $reject ? '0A000' : $native;
@@ -150,6 +161,15 @@ sub exercise
 	like($result, $match, "$id\@result") or diag $ddl;
 	my $delta = $a->query_safe($events, verbose => 0) - $before;
 	is($delta > 0 ? 1 : 0, $target eq '00000' ? 1 : 0, "$id\@channel");
+
+	# Only ADD and VALIDATE leave a CHECK after a successful pair.
+	my %keeps = (addconstraint => 1, validateconstraint => 1);
+	my %final;
+	$final{x} = 1 if $keeps{$first};
+	$final{$same ? 'x' : 'y'} = 1 if $keeps{$second};
+	my @after = map { "ck_$_|$_|t" } sort keys %final;
+	@after = @initial unless $target eq '00000';
+	is($pg->query_safe($checks, verbose => 0), join("\n", @after), "$id\@checks-after");
 
 	# Derive the next INSERT from the control alone. Exercise every
 	# default, identity and generated column and update the historical row.

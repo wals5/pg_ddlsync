@@ -182,22 +182,34 @@ both('MIX-30.switch@definition', $definition, 'd|s|1|1|t');
 both('MIX-30.switch@rows', 'TABLE orders', '1|6|60');
 
 # An insert-only origin can send a key that the relay cannot publish.
+# The first key stays invalid. The second is temporarily invalid and
+# then repaired, so remembering only the last table would miss the first.
+publish(q{CREATE TABLE prices(id int PRIMARY KEY, qty int);
+ALTER TABLE prices REPLICA IDENTITY FULL;
+SELECT ddlsync.register_table('prices');
+INSERT INTO prices VALUES (1,9)});
+progress('MIX-30.stop@ready');
 $start = $sub->safe_psql('postgres', $events);
-publish("ALTER PUBLICATION p_biz SET (publish='insert'); $full");
+publish("ALTER PUBLICATION p_biz SET (publish='insert');
+	BEGIN; $full; ALTER TABLE prices ADD $formula STORED, REPLICA IDENTITY DEFAULT; COMMIT");
 my $state = q{SELECT NOT subenabled FROM pg_subscription WHERE subname='sales'};
-$sub->poll_query_until('postgres', "$state OR EXISTS
+$sub->poll_query_until('postgres', "SELECT ($state) OR EXISTS
 	(SELECT FROM pg_class WHERE oid='orders'::regclass AND relreplident='f')")
   or die 'relay did not finish the key change';
 is($sub->safe_psql('postgres', $state), 't', 'MIX-30.stop@disabled');
 ok($sub->log_contains(qr/replica identity.*generated column/i), 'MIX-30.stop@error');
 is($sub->safe_psql('postgres', $events), $start, 'MIX-30.stop@events');
 is($sub->safe_psql('postgres', $definition), 'd|s|1|1|t', 'MIX-30.stop@unchanged');
-$sub->safe_psql('postgres', q{ALTER PUBLICATION onward SET (publish='insert');
-	ALTER SUBSCRIPTION sales ENABLE});
+is($sub->safe_psql('postgres', 'TABLE prices'), '1|9', 'MIX-30.stop@second');
+$sub->safe_psql('postgres', q{ALTER PUBLICATION onward SET (publish='insert')});
+$sub->safe_psql('postgres', 'ALTER SUBSCRIPTION sales ENABLE')
+  if $sub->safe_psql('postgres', $state) eq 't';
 publish('INSERT INTO orders(id,qty) VALUES (2,8)');
 progress('MIX-30.stop@retry');
 both('MIX-30.stop@definition', $definition, 'f|s|1|1|t');
 both('MIX-30.stop@rows', 'TABLE orders ORDER BY id', "1|6|60\n2|8|80");
+
+both('MIX-30.stop@prices', 'TABLE prices', '1|9|90');
 
 $sub->stop;
 $pub->stop;

@@ -55,7 +55,7 @@ MUTATIONS = [
      "reset_defaults = list_make1(cname);"),
     ("102", "MIX-30.stop@events", C,
      "pending_replica_keys = list_append_unique_oid(pending_replica_keys, relid);",
-     "(void) 0;"),
+     "pending_replica_keys = list_make1_oid(relid);"),
     ("101", "PAIR-01.replicaidentity-replicaidentity@result", C,
      "if (has_ri)\n\t\t\t\t\tereport_unsupported_managed_ddl(relid);",
      "if (false)\n\t\t\t\t\tereport_unsupported_managed_ddl(relid);"),
