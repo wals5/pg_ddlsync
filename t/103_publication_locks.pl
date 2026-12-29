@@ -76,6 +76,15 @@ SELECT ddlsync.register_table('orders')});
   (SELECT count(*) FROM ddlsync.managed_tables) FROM pg_publication WHERE pubname='p'}),
 		't|t|1', "$id\@catalog");
 }
+
+sql(q{CREATE PUBLICATION single FOR TABLE added});
+$holder->query_safe('BEGIN; ALTER TABLE added ADD COLUMN note text');
+my ($rc, undef, $err) = $pub->psql('postgres',
+	"SET lock_timeout='1s'; ALTER PUBLICATION single ADD TABLE extra");
+is($rc, 0, 'CON-18.explicit@add') or diag $err;
+$holder->query_safe('ROLLBACK');
+is(sql(q{SELECT string_agg(tablename,',' ORDER BY tablename) FROM pg_publication_tables
+WHERE pubname='single'}), 'added,extra', 'CON-18.explicit@members');
 $holder->quit;
 $pub->stop;
 done_testing();

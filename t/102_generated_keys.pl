@@ -101,6 +101,8 @@ for my $case (
 	['option', '', q{ALTER PUBLICATION p_biz SET (publish = 'insert, update')}, 'p_biz', 'f|f|t', 't|f|t'],
 	['table', '', q{CREATE PUBLICATION p_extra FOR TABLE orders WITH (publish = 'delete')},
 		'p_extra', '', 'f|t|t'],
+	['add', q{CREATE PUBLICATION p_extra WITH (publish = 'delete')},
+		'ALTER PUBLICATION p_extra ADD TABLE orders', 'p_extra', 'f|t|f', 'f|t|t'],
 	['schema', q{CREATE PUBLICATION p_extra WITH (publish = 'update')},
 		'ALTER PUBLICATION p_extra ADD TABLES IN SCHEMA public', 'p_extra', 't|f|f', 't|f|t'])
 {

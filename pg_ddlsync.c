@@ -6017,25 +6017,6 @@ check_schema_move(DDLCommand *cmd, AlterObjectSchemaStmt *stmt)
 	}
 }
 
-static void
-finish_publication(DDLCommand *cmd)
-{
-	Publication *pub = GetPublicationByName(cmd->publication, false);
-	List	   *options = IsA(cmd->stmt, AlterPublicationStmt)
-		? castNode(AlterPublicationStmt, cmd->stmt)->options : NIL;
-	bool		keys = (!options || find_defelem(options, "publish")) &&
-		(pub->pubactions.pubupdate || pub->pubactions.pubdelete);
-	bool		implicit = keys || pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
-
-	check_core_objects(cmd->channel, cmd->registry);
-	foreach_oid(relid, managed_publication_members(cmd->registry, pub, implicit))
-	{
-		check_publication_member(relid, pub);
-		if (keys)
-			check_replica_key(relid, false);
-	}
-}
-
 static bool
 includes_publication_schema(List *objects)
 {
@@ -6046,6 +6027,41 @@ includes_publication_schema(List *objects)
 			return true;
 	}
 	return false;
+}
+
+static void
+finish_publication(DDLCommand *cmd)
+{
+	Publication *pub = GetPublicationByName(cmd->publication, false);
+	AlterPublicationStmt *alter = IsA(cmd->stmt, AlterPublicationStmt)
+		? castNode(AlterPublicationStmt, cmd->stmt) : NULL;
+	bool		keys = (!alter || !alter->options || find_defelem(alter->options, "publish")) &&
+		(pub->pubactions.pubupdate || pub->pubactions.pubdelete);
+	bool		implicit = keys || pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
+	List	   *members = NIL;
+
+	check_core_objects(cmd->channel, cmd->registry);
+
+	/* Core already holds the explicit targets. Leave existing members alone. */
+	if (alter && alter->action == AP_AddObjects && alter->pubobjects &&
+		!includes_publication_schema(alter->pubobjects))
+	{
+		foreach_node(PublicationObjSpec, spec, alter->pubobjects)
+		{
+			Oid			relid = RangeVarGetRelid(spec->pubtable->relation, NoLock, false);
+
+			if (is_managed_relid(cmd->registry, relid))
+				members = lappend_oid(members, relid);
+		}
+	}
+	else
+		members = managed_publication_members(cmd->registry, pub, implicit);
+	foreach_oid(relid, members)
+	{
+		check_publication_member(relid, pub);
+		if (keys)
+			check_replica_key(relid, false);
+	}
 }
 
 static void
