@@ -6050,12 +6050,15 @@ prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 	 * SET and DROP membership already lock the registry for route checks.
 	 */
 	if (IsA(cmd->stmt, CreatePublicationStmt))
-		lock_registry = all_tables || includes_publication_schema(*objects);
+		lock_registry = includes_publication_schema(*objects);
 	else
 		lock_registry = stored || find_defelem(options, "publish") ||
 			(castNode(AlterPublicationStmt, cmd->stmt)->action == AP_AddObjects &&
 			 includes_publication_schema(*objects));
-	if (lock_registry)
+	/* Core also locks the two automatic exclusions in OpenTableList. */
+	if (all_tables)
+		LockRelationOid(cmd->registry, ShareRowExclusiveLock);
+	else if (lock_registry)
 		LockRelationOid(cmd->registry, ShareLock);
 
 	if (all_tables)
