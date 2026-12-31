@@ -32,13 +32,16 @@ MUTATIONS = [
      "if (implicit || settings)\n\t\tlock_publication_change(AccessShareLock);"),
     ("014", "MIX-31.column@error", C,
      "check_virtual_publications(list_make1_oid(relid));", "(void) 0;"),
-    ("096", "CON-19.commit@atomic", C,
+    ("014", "CON-21.create-option-commit@catalog", C,
+     "else if (adding)\n\t\tlock_publication_change(RowExclusiveLock);",
+     "else if (adding && alter)\n\t\tlock_publication_change(RowExclusiveLock);"),
+    ("096", ("CON-19.commit@atomic", "CON-22.commit@atomic"), C,
      "lock_event_table(event, ShareUpdateExclusiveLock)",
      "lock_event_table(event, AccessShareLock)"),
     ("103", "CON-20.schema@members", C,
      "if (implicit || settings)\n\t\tlock_publication_change(ShareRowExclusiveLock);",
      "if (implicit || settings)\n\t\tlock_publication_change(ShareLock);"),
-    ("103", "CON-18.explicit@drop", C,
+    ("103", "CON-18.drop-retained@result", C,
      "if (alter && alter->action == AP_DropObjects)", "if (false)"),
     ("094", "DEP-14.check-float@error", C,
      "extra_float_digits <= 0 && has_float_output(type)", "false && has_float_output(type)"),
@@ -131,11 +134,16 @@ def main(tmp):
             raise SystemExit(f"{label} needs exactly one matching change in {file}")
         if test not in baseline:
             baseline[test] = run_test(work, env, test)
-        verify(baseline[test], label, False)
+        # A single change can break both initial and already-mapped relays.
+        labels = (label,) if isinstance(label, str) else label
+        for observation in labels:
+            verify(baseline[test], observation, False)
         path.write_text(source.replace(old, new))
         if file == C:
             build()
-        verify(run_test(work, env, test), label, True)
+        result = run_test(work, env, test)
+        for observation in labels:
+            verify(result, observation, True)
         path.write_text(source)
         if file == C:
             shutil.copyfile(original, library)

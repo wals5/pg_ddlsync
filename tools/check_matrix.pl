@@ -120,6 +120,7 @@ opendir my $dir, $logdir or die "$logdir: $! (run the full TAP suite first)\n";
 for my $file (grep { /^regress_log_\d+/ } readdir $dir)
 {
 	open my $log, '<', "$logdir/$file" or die "$file: $!";
+	my (@labels, @subtests);
 	while (<$log>)
 	{
 		# An indented failure may belong to a TODO subtest. Its top-level
@@ -130,12 +131,30 @@ for my $file (grep { /^regress_log_\d+/ } readdir $dir)
 			print "$file: failed TAP result: $_";
 			$failed = 1;
 		}
-		s/^\s*//;
+		# Test::More indents children by four spaces. A parent's TODO or
+		# SKIP only appears on its closing result, so keep a rollback point.
 		die "$file: a subtest name cannot verify an observation\n"
-		  if /^# Subtest: [A-Z]+-\d+\.[a-z0-9-]+\@/;
-		next unless /^ok \d+ - (.*)/;
-		my $label = $1;
-		next if $label =~ /#\s*(?:SKIP|TODO)\b/i;
+		  if /^\s*# Subtest: [A-Z]+-\d+\.[a-z0-9-]+\@/;
+		if (/^( *)# Subtest: / && length($1) == 4 * @subtests)
+		{
+			push @subtests, scalar @labels;
+			next;
+		}
+		next unless /^( *)(not )?ok \d+\b(.*)/;
+		my ($indent, $passed, $tail) = (length($1), !$2, $3);
+		$passed = 0 if $tail =~ /#\s*(?:SKIP|TODO)\b/i;
+		if (@subtests && $indent == 4 * (@subtests - 1))
+		{
+			my $start = pop @subtests;
+			splice @labels, $start unless $passed;
+			next;
+		}
+		push @labels, $1 if $passed && $indent == 4 * @subtests && $tail =~ /^ - (.*)/;
+	}
+	close $log;
+	die "$file: unfinished subtest\n" if @subtests;
+	for my $label (@labels)
+	{
 		my $named = 0;
 		while ($label =~ /\b([A-Z]+-\d+\.[a-z0-9-]+)\b(\@\S*)?/g)
 		{
@@ -148,7 +167,6 @@ for my $file (grep { /^regress_log_\d+/ } readdir $dir)
 			$witness{"$id$check"} = $file if defined $index;
 		}
 	}
-	close $log;
 }
 closedir $dir;
 die "No matrix IDs found in $logdir\n" unless %seen;

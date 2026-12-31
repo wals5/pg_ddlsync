@@ -4,7 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe wait_for_ddl);
 
 my $stored = q{(publish_generated_columns = 'stored')};
 my $pub = node('pub', "CREATE PUBLICATION p_biz FOR ALL TABLES WITH $stored");
@@ -129,39 +129,62 @@ $add});
 conflict('stored', "ALTER PUBLICATION second SET $stored");
 conflict('membership', 'ALTER PUBLICATION extra ADD TABLE orders');
 
-# Either change alone is valid. The pair would put two settings in combined.
-$a->safe_psql('postgres', qq{
-ALTER PUBLICATION second SET ALL TABLES EXCEPT (TABLE orders);
-ALTER PUBLICATION extra SET $none});
-sub concurrent_membership
-{
-	my ($key, $ddl) = @_;
-	my $holder = $a->background_psql('postgres');
-	my $pid = $holder->query_safe("BEGIN; $ddl; SELECT pg_backend_pid()");
-	my $other = $a->background_psql('postgres', on_error_stop => 0);
-	my $other_pid = $other->query_safe('SELECT pg_backend_pid()');
-	$other->query_until(qr/starting/,
-		"\\echo starting\nBEGIN; ALTER PUBLICATION p_biz SET $stored;\n");
-	my $wait = "$pid = ANY(pg_blocking_pids($other_pid))";
-	$a->poll_query_until('postgres', qq{
-SELECT $wait OR (state LIKE 'idle%' AND query LIKE 'ALTER PUBLICATION%')
-FROM pg_stat_activity WHERE pid=$other_pid}) or die 'option change stalled';
-	is($a->safe_psql('postgres', "SELECT $wait"), 't', "MIX-31.$key\@wait");
-	$holder->query_safe('COMMIT');
-	like(scalar $other->query(q{\echo :SQLSTATE :LAST_ERROR_MESSAGE}),
-		qr/0A000 .*publish_generated_columns.*combined/, "MIX-31.$key\@error");
-	$other->query('ROLLBACK');
-	$_->quit for ($holder, $other);
-}
-concurrent_membership('concurrent', 'ALTER PUBLICATION extra ADD TABLE orders');
+# Only a stream that sends row changes compares generated-column settings.
+$a->safe_psql('postgres', q{
+ALTER PUBLICATION p_biz SET (publish='truncate');
+ALTER PUBLICATION second SET (publish='truncate', publish_generated_columns='stored')});
+my $settings = q{SELECT pubname, pubinsert, pubgencols FROM pg_publication
+WHERE pubname IN ('p_biz','second') ORDER BY pubname};
+is($a->safe_psql('postgres', $settings), "p_biz|f|n\nsecond|f|s", 'MIX-32.truncate@settings');
+my ($rc, undef, $err) = $a->psql('postgres',
+	q{ALTER PUBLICATION second SET (publish='insert')});
+ok($rc && $err =~ /publish_generated_columns.*combined/, 'MIX-32.insert@error') or diag $err;
+$a->safe_psql('postgres', q{
+ALTER PUBLICATION second SET (publish='insert', publish_generated_columns='none');
+ALTER PUBLICATION p_biz SET (publish='insert')});
+is($a->safe_psql('postgres', $settings), "p_biz|t|n\nsecond|t|n", 'MIX-32.insert@retry');
 
 # Subscriptions follow names even while the publication is absent.
 $a->safe_psql('postgres', qq{
+ALTER PUBLICATION second SET ALL TABLES EXCEPT (TABLE orders);
 DROP PUBLICATION extra;
 CREATE PUBLICATION parked FOR TABLE orders WITH $stored});
 conflict('rename', 'ALTER PUBLICATION parked RENAME TO extra');
-concurrent_membership('create', 'CREATE PUBLICATION extra FOR TABLE orders');
 
+# Either change alone is valid. After a rollback the waiter must succeed.
+my %member = (add => 'ALTER PUBLICATION extra ADD TABLE orders',
+	create => 'CREATE PUBLICATION extra FOR TABLE orders');
+my $option = "ALTER PUBLICATION p_biz SET $stored";
+my $catalog = q{SELECT pubgencols, EXISTS (SELECT FROM pg_publication_tables
+WHERE pubname='extra' AND tablename='orders') FROM pg_publication WHERE pubname='p_biz'};
+for my $op (sort keys %member)
+{
+	for my $first (qw(member option))
+	{
+		for my $end (qw(commit abort))
+		{
+			my $id = "CON-21.$op-$first-$end";
+			$a->safe_psql('postgres', 'CREATE PUBLICATION extra') if $op eq 'add';
+			my ($one, $two) = ($member{$op}, $option);
+			($one, $two) = ($two, $one) if $first eq 'option';
+			my $holder = $a->background_psql('postgres');
+			my $other = $a->background_psql('postgres', on_error_stop => 0);
+			my $pid = $holder->query_safe("BEGIN; $one; SELECT pg_backend_pid()");
+			wait_for_ddl($a, $other, $id, $two, $pid);
+			$holder->query_safe($end);
+			my $result = $other->query(q{\echo :SQLSTATE :LAST_ERROR_MESSAGE});
+			like($result, $end eq 'commit' ? qr/0A000 .*publish_generated_columns.*combined/
+				: qr/^\s*00000\s*$/, "$id\@result");
+			$_->quit for ($holder, $other);
+
+			my $joined = ($first eq 'member') == ($end eq 'commit');
+			is($a->safe_psql('postgres', $catalog), $joined ? 'n|t' : 's|f', "$id\@catalog");
+			$a->safe_psql('postgres', "ALTER PUBLICATION p_biz SET $none; DROP PUBLICATION IF EXISTS extra");
+		}
+	}
+}
+
+$a->safe_psql('postgres', 'ALTER PUBLICATION second SET ALL TABLES');
 $a->safe_psql('postgres', 'INSERT INTO orders VALUES (2, 2)');
 for my $target ([$b, 'combined'], [$c, 'independent'])
 {

@@ -28,9 +28,15 @@ After the full build and matrix check, run the same mutation checks as CI on Lin
 (cd contrib/pg_ddlsync && python3 .github/regress/mutations.py)
 ```
 
-The runner copies the temporary PostgreSQL installation and the extension sources into a private directory. Each selected TAP file must pass on the original code. A single edit must then make the named matrix observation fail in a completed test. A missing edit, compilation failure, timeout, missing observation or surviving edit fails the run. The normal test logs remain available.
+The runner copies the temporary PostgreSQL installation and the extension sources into a private directory. Each selected TAP file must pass on the original code. A single edit must then make every named matrix observation for that edit fail in a completed test. For example, weakening the relay table lock must break both the unmapped and already-mapped registration cases. A missing edit, compilation failure, timeout, missing observation or surviving edit fails the run. The normal test logs remain available.
 
 Add a small edit to `MUTATIONS` for a failure mechanism that could otherwise escape. Choose a check that observes the effect on a user, such as the value of a backfilled row or the binding of an identity sequence. Keep the edit unique and update it when refactoring the corresponding code. This sample measures detection of those particular errors only.
+
+### Checking concurrent changes
+
+A passing syntax comparison cannot tell which session went first. Declare the cases in the matrix separately from the TAP loops. For example, CON-21 requires eight cases from two ways to add a member, two orders and two transaction outcomes. Each case has separate observations for waiting, the second command's result and the final catalog state. Removing any one of those observations fails the matrix check even if every remaining assertion passes.
+
+Use `wait_for_ddl` in `t/DDLSync.pm` with a background psql session and the expected blocker's PID. It sends the statement, observes the blocker or an early finish, and leaves the session open for the caller to release the holder and read SQLSTATE. Only omit the PID for a queue where the immediate blocker can change. Also run a control that must finish while an unrelated lock is still held. On a relay, check the next write at the last subscriber.
 
 ## Crash recovery
 
