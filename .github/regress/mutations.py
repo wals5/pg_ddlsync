@@ -14,6 +14,34 @@ C = "pg_ddlsync.c"
 
 # Each change must match once and fail the named observation in a completed test.
 MUTATIONS = [
+    ("017", "START-07.schema@rollback", C,
+     "if (SearchSysCacheExists2(PUBLICATIONNAMESPACEMAP,",
+     "if (false && SearchSysCacheExists2(PUBLICATIONNAMESPACEMAP,"),
+    ("024", "REC-23.reused@restore", "pg_ddlsync--1.0.sql",
+     "publish_via_partition_root = false,", ""),
+    ("104", "CON-23.set-parallel@unchanged", C,
+     "if (substream != LOGICALREP_STREAM_OFF)", "if (substream == LOGICALREP_STREAM_ON)"),
+    ("104", "CON-24.set-first@detached", C,
+     "subid = get_object_address(OBJECT_SUBSCRIPTION,",
+     "subid = true ? get_subscription_oid(as->subname, false) : get_object_address(OBJECT_SUBSCRIPTION,"),
+    ("105", ("CON-25.add-on@unchanged", "CON-26.create@slot"), C,
+     "if (!IsA(outer->stmt, CreateSubscriptionStmt) && !IsA(outer->stmt, AlterSubscriptionStmt))",
+     "if (true)"),
+    ("106", "REF-21.enum@error", C, "case F_SATISFIES_HASH_PARTITION:", ""),
+    ("106", "REF-22.regclass@error", C, "case F_REGCLASSSEND:", ""),
+    ("107", "SEQ-03.bigint@error", C, "if (typid != getBaseType(att->atttypid))",
+     "if (false && typid != getBaseType(att->atttypid))"),
+    ("107", ("OPS-05.detached@report", "OPS-06.cache@report"), "tools/schema.sql",
+     "WHERE s.deptype = 'a'", "WHERE false"),
+    ("053", "LOCALE-08.lower@report", "tools/schema.sql", "|funccollid [0-9]+", ""),
+    ("108", ("CON-29.merge@error", "CON-29.check@error"), C,
+     "changed = !equalTupleDescs(", "changed = false && !equalTupleDescs("),
+    ("108", ("CON-28.partial@error", "CON-28.identity@error"), C,
+     "check_pending_reference(indexid);", "(void) 0;"),
+    ("109", "CON-31.index-bare-switch@pub", C,
+     "bind_target(cmd, index->relation, relid);", "(void) 0;"),
+    ("110", "REF-24.same-index@oids", C, "prepare_reindex(cmd, castNode(ReindexStmt, stmt));",
+     "(void) 0;"),
     ("006", "MIX-08.float-precision@sub", C,
      "if (extra_float_digits < 3)", "if (false)"),
     ("015", "ROUTE-21.direct@refresh-1", C,
@@ -128,7 +156,10 @@ def main(tmp):
     shutil.copyfile(library, original)
     baseline = {}
     for test, label, file, old, new in MUTATIONS:
-        path = work / file
+        if file == "pg_ddlsync--1.0.sql":
+            path, = runtime.rglob(file)
+        else:
+            path = work / file
         source = path.read_text()
         if source.count(old) != 1:
             raise SystemExit(f"{label} needs exactly one matching change in {file}")

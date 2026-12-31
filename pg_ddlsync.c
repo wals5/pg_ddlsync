@@ -223,7 +223,11 @@ typedef struct DDLCommand
 	List	   *pubnames;
 	List	   *slots;			/* checked targets, pending the first event */
 	bool		explicit_slots;
-	const char *subname;		/* index before rename/drop, or comment target */
+	const char *subname;		/* subscription, index, or comment target */
+	bool		claims_channel;
+	struct DDLCommand *outer;
+	Oid			renaming_schema;
+	RangeVar   *missing;		/* IF EXISTS found no target before start triggers */
 	AlterTablePreInfo *alter;
 	List	   *indexes;
 	List	   *prune;
@@ -241,6 +245,10 @@ static bool ddlsync_internal = false;
 static ProcessUtility_hook_type prev_ProcessUtility_hook = NULL;
 static object_access_hook_type prev_object_access_hook = NULL;
 static DDLCommand *cascade_command = NULL;
+static DDLCommand *pending_ddl;
+static ExecutorCheckPerms_hook_type prev_check_perms;
+
+static bool check_early_index_refs(Node *node, void *context);
 
 /* -------------------------------------------------------------------------
  * Identity & Core Extension Object Lookups
@@ -301,8 +309,8 @@ ddlsync_registry_oid(void)
 }
 
 /*
- * Existing FOR ALL TABLES publications predate our utility hook. Add just
- * the two exclusions, leaving their other memberships and options intact.
+ * Existing publications predate our utility hook. Exclude the two tables
+ * from FOR ALL TABLES. A schema publication cannot exclude individual tables.
  * Use the core mapping helper for dependencies and relcache invalidation.
  */
 Datum
@@ -312,6 +320,7 @@ ddlsync_exclude_internal_tables(PG_FUNCTION_ARGS)
 	PublicationRelInfo registry = {.except = true};
 	AlterPublicationStmt *stmt = makeNode(AlterPublicationStmt);
 	List	   *pubids;
+	Oid			nspid;
 	Oid			reserved;
 	ListCell   *lc;
 
@@ -321,7 +330,9 @@ ddlsync_exclude_internal_tables(PG_FUNCTION_ARGS)
 	channel.relation = table_open(ddlsync_channel_oid(), NoLock);
 	registry.relation = table_open(ddlsync_registry_oid(), NoLock);
 	stmt->for_all_tables = true;
-	pubids = GetAllTablesPublications();
+	nspid = RelationGetNamespace(channel.relation);
+	pubids = list_concat_unique_oid(GetAllTablesPublications(),
+									GetSchemaPublications(nspid));
 	reserved = get_publication_oid(DDLSYNC_PUBLICATION, true);
 	if (OidIsValid(reserved))
 		pubids = list_append_unique_oid(pubids, reserved);
@@ -347,6 +358,14 @@ ddlsync_exclude_internal_tables(PG_FUNCTION_ARGS)
 					(errcode(ERRCODE_DUPLICATE_OBJECT),
 					 errmsg("publication \"%s\" already has members", DDLSYNC_PUBLICATION),
 					 errhint("Rename the existing publication before installing pg_ddlsync.")));
+
+		if (SearchSysCacheExists2(PUBLICATIONNAMESPACEMAP,
+								  ObjectIdGetDatum(nspid), ObjectIdGetDatum(pubid)))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
+					 errmsg("publication \"%s\" includes schema \"%s\"",
+							NameStr(pub->pubname), DDLSYNC_SCHEMA),
+					 errhint("Remove the schema from the publication before installing pg_ddlsync.")));
 
 		if (pub->puballtables)
 		{
@@ -719,7 +738,9 @@ begin_column_dependencies(Oid relid, AttrNumber attnum)
 	ScanKeyInit(&key[2], Anum_pg_depend_refobjsubid, BTEqualStrategyNumber,
 				F_INT4EQ, Int32GetDatum(attnum));
 
-	return systable_beginscan(depRel, DependReferenceIndexId, true, NULL, 3, key);
+	/* A database or schema REINDEX needs dependencies on all relations. */
+	return systable_beginscan(depRel, DependReferenceIndexId, true, NULL,
+							  OidIsValid(relid) ? 3 : 1, key);
 }
 
 static void
@@ -955,8 +976,8 @@ build_replica_identity_sql(Relation rel, const char *schema, const char *table)
 	return NULL;
 }
 
-static bool types_have_references(List *types);
-static bool values_have_references(List *args);
+static bool types_have_references(List *types, bool include_enums);
+static bool values_have_references(List *args, bool include_enums);
 
 /* Built-in reg* types have an implicit binary cast to oid. */
 static bool
@@ -1008,7 +1029,7 @@ is_reference_range(Oid type)
 		return false;
 	kind = get_typtype(getBaseType(type));
 	return (kind == TYPTYPE_RANGE || kind == TYPTYPE_MULTIRANGE) &&
-		types_have_references(list_make1_oid(type));
+		types_have_references(list_make1_oid(type), false);
 }
 
 /* Ordering and hashing nested values can use the numeric OIDs of their fields. */
@@ -1033,13 +1054,29 @@ uses_reference_oids(Node *node, Oid fn, List *args)
 
 	switch (fn)
 	{
+		/* Binary send exposes the local object OID even in text replication. */
+		case F_REGCLASSSEND:
+		case F_REGCOLLATIONSEND:
+		case F_REGCONFIGSEND:
+		case F_REGDATABASESEND:
+		case F_REGDICTIONARYSEND:
+		case F_REGNAMESPACESEND:
+		case F_REGOPERATORSEND:
+		case F_REGOPERSEND:
+		case F_REGPROCEDURESEND:
+		case F_REGPROCSEND:
+		case F_REGROLESEND:
+		case F_REGTYPESEND:
+		case F_HASHENUM:
+		case F_HASHENUMEXTENDED:
+			return true;
+
+		/* Ordinary enum ordering uses the labels' logical sort order. */
 		case F_ARRAY_LT:
 		case F_ARRAY_LE:
 		case F_ARRAY_GT:
 		case F_ARRAY_GE:
 		case F_BTARRAYCMP:
-		case F_HASH_ARRAY:
-		case F_HASH_ARRAY_EXTENDED:
 		case F_WIDTH_BUCKET_ANYCOMPATIBLE_ANYCOMPATIBLEARRAY:
 		case F_ARRAY_LARGER:
 		case F_ARRAY_SMALLER:
@@ -1051,16 +1088,26 @@ uses_reference_oids(Node *node, Oid fn, List *args)
 		case F_RECORD_GT:
 		case F_RECORD_GE:
 		case F_BTRECORDCMP:
-		case F_HASH_RECORD:
-		case F_HASH_RECORD_EXTENDED:
 		case F_RECORD_LARGER:
 		case F_RECORD_SMALLER:
+			return values_have_references(args, false);
+
+		/* Hashing and physical comparisons use the label OIDs themselves. */
+		case F_HASH_ARRAY:
+		case F_HASH_ARRAY_EXTENDED:
+		case F_HASH_RECORD:
+		case F_HASH_RECORD_EXTENDED:
+		case F_HASH_RANGE:
+		case F_HASH_RANGE_EXTENDED:
+		case F_HASH_MULTIRANGE:
+		case F_HASH_MULTIRANGE_EXTENDED:
+		case F_SATISFIES_HASH_PARTITION:
 		case F_RECORD_IMAGE_LT:
 		case F_RECORD_IMAGE_LE:
 		case F_RECORD_IMAGE_GT:
 		case F_RECORD_IMAGE_GE:
 		case F_BTRECORDIMAGECMP:
-			return values_have_references(args);
+			return values_have_references(args, true);
 		default:
 			return false;
 	}
@@ -1083,7 +1130,7 @@ contains_local_oid(Node *node, void *context)
 	if (IsA(node, Var))
 		return castNode(Var, node)->varattno == TableOidAttributeNumber;
 	if (IsA(node, MinMaxExpr) &&
-		values_have_references(castNode(MinMaxExpr, node)->args))
+		values_have_references(castNode(MinMaxExpr, node)->args, false))
 		return true;
 
 	/* PostgreSQL represents lexicographic ordering separately from OpExpr. */
@@ -1091,8 +1138,8 @@ contains_local_oid(Node *node, void *context)
 	{
 		RowCompareExpr *row = castNode(RowCompareExpr, node);
 
-		if (values_have_references(row->largs) ||
-			values_have_references(row->rargs))
+		if (values_have_references(row->largs, false) ||
+			values_have_references(row->rargs, false))
 			return true;
 	}
 
@@ -1183,8 +1230,12 @@ catalog_expr(SysCacheIdentifier cache, HeapTuple tup, AttrNumber attnum)
 {
 	bool		isnull;
 	Datum		value = SysCacheGetAttr(cache, tup, attnum, &isnull);
+	Node	   *expr = isnull ? NULL : stringToNode(TextDatumGetCString(value));
 
-	return isnull ? NULL : stringToNode(TextDatumGetCString(value));
+	/* CHECKs, expression indexes and predicates can name an outer DDL target. */
+	if (pending_ddl)
+		check_early_index_refs(expr, NIL);
+	return expr;
 }
 
 static void
@@ -1246,6 +1297,48 @@ check_local_oid(Relation rel, Form_pg_attribute att, Node *expr, bool deparse)
 }
 
 /*
+ * An end trigger can already see a new relation name or identity sequence.
+ * A nested event would reach the subscriber before that name exists there.
+ */
+static void
+check_pending_reference(Oid oid)
+{
+	for (DDLCommand *outer = pending_ddl; outer; outer = outer->outer)
+	{
+		Oid			owner;
+		int32		attnum;
+
+		if (!OidIsValid(outer->relid))
+			continue;
+		if (IsA(outer->stmt, RenameStmt))
+		{
+			RenameStmt *rename = castNode(RenameStmt, outer->stmt);
+
+			if ((rename->renameType != OBJECT_TABLE && rename->renameType != OBJECT_INDEX) ||
+				get_relname_relid(rename->newname, get_rel_namespace(outer->relid)) != oid)
+				continue;
+		}
+		else if (IsA(outer->stmt, IndexStmt))
+		{
+			if (get_rel_relkind(oid) != RELKIND_INDEX ||
+				IndexGetRelation(oid, true) != outer->relid || list_member_oid(outer->indexes, oid))
+				continue;
+		}
+		else if (!outer->alter || get_rel_relkind(oid) != RELKIND_SEQUENCE ||
+				 !sequenceIsOwned(oid, DEPENDENCY_INTERNAL, &owner, &attnum) ||
+				 owner != outer->relid ||
+				 (attnum <= outer->alter->desc->natts &&
+				  TupleDescAttr(outer->alter->desc, attnum - 1)->attidentity))
+			continue;
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("nested DDL references \"%s\" before it is available on the subscriber",
+						get_rel_name(oid)),
+				 errhint("Issue the dependent command after the outer statement finishes.")));
+	}
+}
+
+/*
  * A constant is one node even when its value contains nested references.
  * Inspect the typed values before deparsing can bind a reused index name to
  * a different object on the subscriber.
@@ -1262,6 +1355,8 @@ check_index_datum(List *pending, Oid type, Datum value)
 	{
 		Oid			indexid = DatumGetObjectId(value);
 
+		if (pending_ddl && OidIsValid(indexid))
+			check_pending_reference(indexid);
 		if (list_member_oid(pending, indexid))
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -1345,7 +1440,7 @@ check_early_index_refs(Node *node, void *context)
 {
 	List	   *pending = context;
 
-	if (!node || !pending)
+	if (!node || (!pending && !pending_ddl))
 		return false;
 	if (IsA(node, Const))
 	{
@@ -1434,6 +1529,7 @@ static char *
 format_default_change(const char *schema, const char *table,
 					  const char *column, Node *expr)
 {
+	check_early_index_refs(expr, NIL);
 	return psprintf("ALTER TABLE ONLY %s.%s ALTER COLUMN %s %s",
 					quote_identifier(schema), quote_identifier(table),
 					quote_identifier(column),
@@ -1506,7 +1602,7 @@ queue_type_members(List *types, Form_pg_type type)
 }
 
 static bool
-types_have_references(List *types)
+types_have_references(List *types, bool include_enums)
 {
 	for (int i = 0; i < list_length(types); i++)
 	{
@@ -1518,7 +1614,7 @@ types_have_references(List *types)
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot determine the fields of an anonymous record used for ordering or hashing"),
 					 errhint("Cast the record to a named composite type or use individual fields.")));
-		if (is_oid_alias(oid))
+		if (is_oid_alias(oid) || (include_enums && type_is_enum(oid)))
 			return true;
 		tup = SearchSysCache1(TYPEOID, ObjectIdGetDatum(oid));
 		if (!HeapTupleIsValid(tup))
@@ -1599,14 +1695,14 @@ queue_value_types(List *types, Node *value)
 }
 
 static bool
-values_have_references(List *args)
+values_have_references(List *args, bool include_enums)
 {
 	List	   *types = NIL;
 	ListCell   *lc;
 
 	foreach(lc, args)
 		types = queue_value_types(types, lfirst(lc));
-	return types_have_references(types);
+	return types_have_references(types, include_enums);
 }
 
 /* Follow direct types and function or operator results in pg_depend. */
@@ -1903,6 +1999,20 @@ format_add_constraint(const char *schema, const char *table, Form_pg_constraint 
 					deparse_constraintdef_safe(con->oid));
 }
 
+static Oid
+sequence_type(Oid seqid)
+{
+	HeapTuple	tup;
+	Oid			typid;
+
+	tup = SearchSysCache1(SEQRELID, ObjectIdGetDatum(seqid));
+	if (!HeapTupleIsValid(tup))
+		elog(ERROR, "cache lookup failed for sequence %u", seqid);
+	typid = ((Form_pg_sequence) GETSTRUCT(tup))->seqtypid;
+	ReleaseSysCache(tup);
+	return typid;
+}
+
 /*
  * A serial column can lose its default or refer to a renamed sequence.
  * Create the sequence before the table so the actual default resolves, then
@@ -1916,22 +2026,15 @@ append_owned_sequences(Oid relid, const char *schema, const char *table,
 	{
 		Oid			owner;
 		int32		attnum;
-		HeapTuple	tup;
-		Oid			typid;
 		char	   *seqname;
 
 		if (!sequenceIsOwned(seqid, DEPENDENCY_AUTO, &owner, &attnum))
 			continue;
 		Assert(owner == relid);
-		tup = SearchSysCache1(SEQRELID, ObjectIdGetDatum(seqid));
-		if (!HeapTupleIsValid(tup))
-			elog(ERROR, "cache lookup failed for sequence %u", seqid);
-		typid = ((Form_pg_sequence) GETSTRUCT(tup))->seqtypid;
-		ReleaseSysCache(tup);
 
 		seqname = quote_qualified_identifier(schema, get_rel_name(seqid));
 		appendStringInfo(ddl, "; CREATE SEQUENCE %s AS %s", seqname,
-						 format_type_be_qualified(typid));
+						 format_type_be_qualified(sequence_type(seqid)));
 		append_sequence_options(ddl, seqid, NIL);
 		appendStringInfo(post, "; ALTER SEQUENCE %s OWNED BY %s.%s.%s",
 						 seqname, quote_identifier(schema), quote_identifier(table),
@@ -2314,8 +2417,26 @@ validate_managed_table(Relation rel)
 
 	for (i = 0; i < desc->natts; i++)
 	{
-		if (!TupleDescAttr(desc, i)->attisdropped)
-			ncols++;
+		Form_pg_attribute att = TupleDescAttr(desc, i);
+
+		if (att->attisdropped)
+			continue;
+		ncols++;
+
+		/* CREATE TABLE derives an identity sequence's type from the column. */
+		if (att->attidentity)
+		{
+			Oid			seqid = getIdentitySequence(rel, att->attnum, false);
+			Oid			typid = sequence_type(seqid);
+
+			if (typid != getBaseType(att->atttypid))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("identity sequence \"%s\" has type %s, incompatible with column \"%s.%s.%s\" of type %s",
+								get_rel_name(seqid), format_type_be(typid),
+								schema, table, NameStr(att->attname), format_type_be(att->atttypid)),
+						 errhint("Align the identity sequence type with the column before registration.")));
+		}
 	}
 	if (ncols == 0)
 		ereport(ERROR,
@@ -3867,7 +3988,15 @@ open_table_for_reg_op(Oid relid, const char *fnname,
 		Oid			nspoid = get_rel_namespace(relid);
 
 		if (OidIsValid(nspoid))
+		{
+			for (DDLCommand *outer = pending_ddl; outer; outer = outer->outer)
+				if (nspoid == outer->renaming_schema)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("cannot register a table during a rename of its schema"),
+							 errhint("Register the table after ALTER SCHEMA finishes.")));
 			LockDatabaseObject(NamespaceRelationId, nspoid, 0, AccessShareLock);
+		}
 		rel = table_open(relid, AccessExclusiveLock);
 		if (RelationGetNamespace(rel) == nspoid)
 			break;
@@ -4039,16 +4168,45 @@ check_subscription_cutoff(AlterSubscriptionStmt *as, Oid subid)
 				 errhint("Keep the old publications until the subscription has applied the marker.")));
 }
 
+/*
+ * An event trigger can take its own backend's locks again. Keep the checked
+ * name stable until core finishes, and reject a second claim on the channel
+ * before CREATE can make a remote slot. Other subscriptions are independent.
+ */
 static void
-check_subscription_pre(Node *stmt, Oid channel, Oid registry)
+check_nested_subscription(const char *name, bool claims_channel)
 {
+	for (DDLCommand *outer = pending_ddl; outer; outer = outer->outer)
+	{
+		if (!IsA(outer->stmt, CreateSubscriptionStmt) && !IsA(outer->stmt, AlterSubscriptionStmt))
+			continue;
+		if (strcmp(name, outer->subname) == 0 ||
+			(claims_channel && outer->claims_channel))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("nested subscription change conflicts with subscription \"%s\"",
+							outer->subname),
+					 errhint("Run the subscription changes as separate statements.")));
+	}
+}
+
+static void
+check_subscription_pre(DDLCommand *cmd)
+{
+	Node	   *stmt = cmd->stmt;
+	Oid			channel = cmd->channel;
+	Oid			registry = cmd->registry;
+
 	if (IsA(stmt, CreateSubscriptionStmt))
 	{
 		CreateSubscriptionStmt *cs = castNode(CreateSubscriptionStmt, stmt);
 		DefElem    *twophase;
 		DefElem    *streaming;
 
-		if (!pub_list_has_channel_pub(cs->publication))
+		cmd->subname = cs->subname;
+		cmd->claims_channel = pub_list_has_channel_pub(cs->publication);
+		check_nested_subscription(cmd->subname, cmd->claims_channel);
+		if (!cmd->claims_channel)
 			return;
 
 		if (!superuser())
@@ -4088,18 +4246,30 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 		Subscription *sub;
 		bool		managed;
 		bool		check_cutoff;
+		DefElem    *refresh = find_defelem(as->options, "refresh");
 		char		substream;
 		char		subtwophase;
 
-		subid = GetSysCacheOid2(SUBSCRIPTIONNAME, Anum_pg_subscription_oid,
-								ObjectIdGetDatum(MyDatabaseId),
-								CStringGetDatum(as->subname));
-		if (!OidIsValid(subid))
-			return;
+		cmd->subname = as->subname;
+		cmd->claims_channel =
+			(as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
+			 as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION) &&
+			pub_list_has_channel_pub(as->publication);
+		check_nested_subscription(cmd->subname, cmd->claims_channel);
 
-		sub = GetSubscription(subid, true);
-		if (sub == NULL)
-			return;
+		/*
+		 * A wait for the channel can change both the options and the
+		 * publication list. Take that lock first, then resolve and lock
+		 * the subscription by name before deciding whether SET is a no-op.
+		 * With refresh disabled a new attachment is never allowed, so
+		 * the subscription lock alone suffices.
+		 */
+		if (cmd->claims_channel && (!refresh || defGetBoolean(refresh)))
+			LockRelationOid(channel, ShareUpdateExclusiveLock);
+		subid = get_object_address(OBJECT_SUBSCRIPTION,
+								   (Node *) makeString(as->subname), NULL,
+								   AccessExclusiveLock, false).objectId;
+		sub = GetSubscription(subid, false);
 
 		managed = pub_list_has_channel_pub(sub->publications);
 		/* A SET retry may supply a cutoff after membership already changed. */
@@ -4118,13 +4288,8 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 		 * via ADD PUBLICATION or SET PUBLICATION, provided safety invariants
 		 * hold (single managed subscription, streaming = off, two_phase = off).
 		 */
-		if (!managed &&
-			(as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
-			 as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION) &&
-			pub_list_has_channel_pub(as->publication))
+		if (!managed && cmd->claims_channel)
 		{
-			DefElem    *refresh = find_defelem(as->options, "refresh");
-
 			if (!superuser())
 				ereport(ERROR,
 						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
@@ -4139,8 +4304,6 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 						 errhint("Omit the refresh option or set refresh = true to initialize the DDL channel.")));
 
 			check_core_objects(channel, registry);
-			LockRelationOid(channel, ShareUpdateExclusiveLock);
-
 			if (OidIsValid(find_incoming_ddlsync_sub(subid)))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -4190,7 +4353,6 @@ check_subscription_pre(Node *stmt, Oid channel, Oid registry)
 			bool		lists_channel = pub_list_has_channel_pub(as->publication);
 			bool		detach = (as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION && lists_channel) ||
 				(as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION && !lists_channel);
-			DefElem    *refresh = find_defelem(as->options, "refresh");
 
 			if (detach)
 			{
@@ -4225,18 +4387,15 @@ static void
 sync_subscription_post(DDLCommand *cmd)
 {
 	Node	   *stmt = cmd->stmt;
-	const char *subname;
+	const char *subname = cmd->subname;
 	Oid			subid;
 	XLogRecPtr	lsn;
 	bool		check_routes = false;
 
-	if (IsA(stmt, CreateSubscriptionStmt))
-		subname = castNode(CreateSubscriptionStmt, stmt)->subname;
-	else
+	if (IsA(stmt, AlterSubscriptionStmt))
 	{
 		AlterSubscriptionStmt *as = castNode(AlterSubscriptionStmt, stmt);
 
-		subname = as->subname;
 		check_routes = as->kind == ALTER_SUBSCRIPTION_ADD_PUBLICATION ||
 			as->kind == ALTER_SUBSCRIPTION_DROP_PUBLICATION ||
 			as->kind == ALTER_SUBSCRIPTION_SET_PUBLICATION ||
@@ -4679,8 +4838,8 @@ capture_alter_pre_info(Oid relid, List *cmds)
 	TupleDesc	desc = RelationGetDescr(rel);
 	int			i;
 
-	/* ALTER invalidates the relcache descriptor. Keep the original types. */
-	info->desc = CreateTupleDescCopy(desc);
+	/* Nested writes also need the old NOT NULL and CHECK definitions. */
+	info->desc = CreateTupleDescCopyConstr(desc);
 	for (i = 0; i < desc->natts; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(desc, i);
@@ -5108,6 +5267,7 @@ finish_alter_table(DDLCommand *command)
 typedef struct DDLTarget
 {
 	bool		drop;
+	bool		reindex;
 	LOCKMODE	heap_lock;
 	Oid			heap_oid;
 	Oid			partition_parent;
@@ -5132,13 +5292,15 @@ lock_ddl_heap(const RangeVar *rv, Oid oid, Oid oldoid, void *arg)
 		return;
 
 	/* DROP also permits the schema owner. Check before taking a strong lock. */
-	if (!target->drop ||
-		!object_ownercheck(NamespaceRelationId, get_rel_namespace(oid), GetUserId()))
+	if (!target->reindex && (!target->drop ||
+		!object_ownercheck(NamespaceRelationId, get_rel_namespace(oid), GetUserId())))
 		RangeVarCallbackOwnsRelation(rv, oid, oldoid, NULL);
 
 	if (target->heap_lock != NoLock && oid != oldoid)
 	{
 		target->heap_oid = IndexGetRelation(oid, true);
+		if (target->reindex && OidIsValid(target->heap_oid))
+			RangeVarCallbackMaintainsTable(rv, target->heap_oid, InvalidOid, NULL);
 		if (OidIsValid(target->heap_oid))
 			LockRelationOid(target->heap_oid, target->heap_lock);
 	}
@@ -5399,6 +5561,13 @@ migration_xact(XactEvent event, void *arg)
 static void
 save_target(DDLCommand *cmd, Oid relid)
 {
+	for (DDLCommand *outer = pending_ddl; outer; outer = outer->outer)
+		if (outer->relid == relid)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot synchronize nested DDL on table \"%s.%s\"", outer->schema, outer->table),
+					 errhint("Issue the commands as separate statements in the same transaction.")));
+
 	cmd->relid = relid;
 	cmd->schema = get_namespace_name(get_rel_namespace(relid));
 	cmd->table = get_rel_name(relid);
@@ -5493,6 +5662,31 @@ check_owned_by(DDLCommand *cmd, List *options)
 	}
 }
 
+/*
+ * Core repeats the lookup after ddl_command_start. Qualify the private
+ * parse tree with the locked relation's namespace, even for local tables.
+ * An initially missing name can also appear during the trigger.
+ */
+static void
+bind_target(DDLCommand *cmd, RangeVar *rv, Oid relid)
+{
+	if (!OidIsValid(relid))
+	{
+		Oid			nsp;
+
+		/*
+		 * A trigger can restore search_path before we get control back.
+		 * Pin a miss to a namespace we already searched, then check for
+		 * creation or rename into that exact name after the command.
+		 */
+		if (!rv->schemaname && fetch_search_path_array(&nsp, 1) > 0)
+			rv->schemaname = get_namespace_name(nsp);
+		cmd->missing = rv;
+	}
+	else if (!rv->schemaname)
+		rv->schemaname = get_namespace_name(get_rel_namespace(relid));
+}
+
 static void
 prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 {
@@ -5504,6 +5698,7 @@ prepare_alter_table(DDLCommand *cmd, AlterTableStmt *alter)
 		? lock_ddl_target(alter->relation, true, mode, false)
 		: AlterTableLookupRelation(alter, mode);
 
+	bind_target(cmd, alter->relation, relid);
 	if (!OidIsValid(relid))
 		return;
 	/* Both ALTER SEQUENCE and ALTER TABLE accept SET UNLOGGED. */
@@ -5575,6 +5770,7 @@ prepare_index(DDLCommand *cmd, IndexStmt *index)
 												 RangeVarCallbackOwnsRelation, NULL);
 	Relation	rel;
 
+	bind_target(cmd, index->relation, relid);
 	if (!capture_target(cmd, relid))
 		return;
 	if (index->concurrent)
@@ -5735,6 +5931,7 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 					 errmsg("cannot rename schema \"%s\"", DDLSYNC_SCHEMA)));
 		/* Take RenameSchema's lock before scanning for new registrations. */
 		nspoid = lock_schema_by_name(r->subname, AccessExclusiveLock, false);
+		cmd->renaming_schema = nspoid;
 		hit = find_managed_rel_in_schema(read_managed_relids(cmd->registry), nspoid);
 		if (OidIsValid(hit) && !subscriber_override(cmd, hit))
 			ereport_unsupported_managed_ddl(hit);
@@ -5755,6 +5952,7 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 	if (r->relation == NULL)
 		return;
 	relid = lock_rename_target(r, &cmd->subname);
+	bind_target(cmd, r->relation, relid);
 	check_sequence_owner(cmd, relid);
 	if (!capture_target(cmd, relid))
 		return;
@@ -5782,20 +5980,11 @@ check_indirect_drop(DDLCommand *cmd, Oid relid)
 	cmd->after = finish_prune;
 }
 
-/*
- * Core discovers the full dependency graph under lock. Inspect actual
- * deletions instead of maintaining a second traversal of pg_depend.
- */
-static void
-guard_cascade(ObjectAccessType access, Oid classid, Oid objid,
-			  int subid, void *arg)
+/* Resolve catalog dependencies back to the table whose definition uses them. */
+static Oid
+definition_table(Oid classid, Oid objid)
 {
 	Oid			relid = InvalidOid;
-
-	if (prev_object_access_hook)
-		prev_object_access_hook(access, classid, objid, subid, arg);
-	if (access != OAT_DROP)
-		return;
 
 	if (classid == RelationRelationId)
 		relid = get_rel_relkind(objid) == RELKIND_INDEX
@@ -5813,6 +6002,107 @@ guard_cascade(ObjectAccessType access, Oid classid, Oid objid,
 		}
 	}
 
+	return relid;
+}
+
+/*
+ * Concurrent REINDEX replaces the index OID. A regclass constant in a
+ * stored expression would keep the old value even after the name switches.
+ * Look up catalog references before REINDEX can commit its first phase.
+ */
+static void
+check_index_replacement(DDLCommand *cmd, Oid indexid, Oid namespaceid)
+{
+	SysScanDesc scan = begin_column_dependencies(indexid, 0);
+	HeapTuple	tup;
+
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
+	{
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
+		Oid			relid;
+
+		if (dep->deptype != DEPENDENCY_NORMAL || dep->refobjsubid != 0)
+			continue;
+		if (!OidIsValid(indexid) &&
+			(get_rel_relkind(dep->refobjid) != RELKIND_INDEX ||
+			 (OidIsValid(namespaceid) && get_rel_namespace(dep->refobjid) != namespaceid)))
+			continue;
+
+		relid = definition_table(dep->classid, dep->objid);
+		if (managed_target(cmd, relid))
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot REINDEX CONCURRENTLY index \"%s\" referenced by registered table \"%s.%s\"",
+							get_rel_name(dep->refobjid),
+							get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid)),
+					 errhint("Use REINDEX without CONCURRENTLY to preserve the index OID.")));
+	}
+	end_catalog_scan(scan);
+}
+
+static void
+prepare_reindex(DDLCommand *cmd, ReindexStmt *stmt)
+{
+	bool		concurrently = false;
+	Oid			oid;
+
+	/* Match ExecReindex: a trailing CONCURRENTLY is the last option. */
+	foreach_node(DefElem, opt, stmt->params)
+	{
+		if (strcmp(opt->defname, "concurrently") == 0)
+			concurrently = defGetBoolean(opt);
+	}
+	if (!concurrently || stmt->kind == REINDEX_OBJECT_SYSTEM)
+		return;
+	if (!stmt->relation)
+	{
+		Oid			nsp = stmt->kind == REINDEX_OBJECT_SCHEMA ?
+			get_namespace_oid(stmt->name, false) : InvalidOid;
+
+		check_index_replacement(cmd, InvalidOid, nsp);
+		return;
+	}
+
+	/* Match core's heap-before-index lock order and pin its name for triggers. */
+	if (stmt->kind == REINDEX_OBJECT_INDEX)
+	{
+		DDLTarget	target = {.reindex = true, .heap_lock = ShareUpdateExclusiveLock};
+
+		oid = RangeVarGetRelidExtended(stmt->relation, ShareUpdateExclusiveLock,
+									   0, lock_ddl_heap, &target);
+		if (OidIsValid(target.heap_oid))
+			check_index_replacement(cmd, oid, InvalidOid);
+	}
+	else
+	{
+		Relation	rel;
+
+		oid = RangeVarGetRelidExtended(stmt->relation, ShareUpdateExclusiveLock,
+									   0, RangeVarCallbackMaintainsTable, NULL);
+		rel = table_open(oid, NoLock);
+		foreach_oid(idxoid, RelationGetIndexList(rel))
+			check_index_replacement(cmd, idxoid, InvalidOid);
+		table_close(rel, NoLock);
+	}
+	bind_target(cmd, stmt->relation, oid);
+}
+
+/*
+ * Core discovers the full dependency graph under lock. Inspect actual
+ * deletions instead of maintaining a second traversal of pg_depend.
+ */
+static void
+guard_cascade(ObjectAccessType access, Oid classid, Oid objid,
+			  int subid, void *arg)
+{
+	Oid			relid = InvalidOid;
+
+	if (prev_object_access_hook)
+		prev_object_access_hook(access, classid, objid, subid, arg);
+	if (access != OAT_DROP)
+		return;
+
+	relid = definition_table(classid, objid);
 	if (managed_target(cascade_command, relid))
 		check_indirect_drop(cascade_command, relid);
 }
@@ -6019,7 +6309,7 @@ prepare_comment(DDLCommand *cmd, CommentStmt *cstmt)
 	}
 	else
 		addr = get_object_address(cstmt->objtype, cstmt->object,
-								  &crel, ShareUpdateExclusiveLock, true);
+								  &crel, ShareUpdateExclusiveLock, false);
 	if (crel != NULL)
 	{
 		relid = RelationGetRelid(crel);
@@ -6045,6 +6335,14 @@ prepare_comment(DDLCommand *cmd, CommentStmt *cstmt)
 		relation_close(crel, NoLock);
 	}
 
+	if (OidIsValid(relid))
+	{
+		List	   *names = castNode(List, cstmt->object);
+		bool		member = cstmt->objtype == OBJECT_COLUMN || cstmt->objtype == OBJECT_TABCONSTRAINT;
+
+		if (list_length(names) == (member ? 2 : 1))
+			cstmt->object = (Node *) lcons(makeString(get_namespace_name(get_rel_namespace(relid))), names);
+	}
 	if (!capture_target(cmd, relid))
 		return;
 	/* System columns have no replicated definition. Keep their comments local. */
@@ -6253,7 +6551,9 @@ needs_private_tree(Node *stmt)
 		return castNode(CreatePublicationStmt, stmt)->for_all_tables;
 	if (IsA(stmt, AlterPublicationStmt))
 		return castNode(AlterPublicationStmt, stmt)->for_all_tables;
-	return IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt);
+	return IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt) ||
+		IsA(stmt, AlterTableStmt) || IsA(stmt, RenameStmt) || IsA(stmt, CommentStmt) ||
+		IsA(stmt, IndexStmt) || IsA(stmt, ReindexStmt);
 }
 
 static void
@@ -6262,9 +6562,22 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 	cmd->stmt = stmt;
 	if (IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt))
 	{
-		check_subscription_pre(stmt, cmd->channel, cmd->registry);
+		check_subscription_pre(cmd);
 		cmd->after = sync_subscription_post;
 		return;
+	}
+
+	if (pending_ddl)
+	{
+		if (IsA(stmt, DropSubscriptionStmt))
+			check_nested_subscription(castNode(DropSubscriptionStmt, stmt)->subname, false);
+		if (IsA(stmt, RenameStmt) && castNode(RenameStmt, stmt)->renameType == OBJECT_SUBSCRIPTION)
+		{
+			RenameStmt *r = castNode(RenameStmt, stmt);
+
+			check_nested_subscription(strVal(r->object), false);
+			check_nested_subscription(r->newname, false);
+		}
 	}
 
 	cmd->subscriber = OidIsValid(find_incoming_ddlsync_sub(InvalidOid));
@@ -6306,6 +6619,9 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 			break;
 		case T_AlterTableStmt:
 			prepare_alter_table(cmd, castNode(AlterTableStmt, stmt));
+			break;
+		case T_ReindexStmt:
+			prepare_reindex(cmd, castNode(ReindexStmt, stmt));
 			break;
 		case T_IndexStmt:
 			prepare_index(cmd, castNode(IndexStmt, stmt));
@@ -6364,6 +6680,43 @@ prepare_utility(DDLCommand *cmd, Node *stmt)
 	}
 }
 
+/*
+ * Installed only during a synchronized ALTER. The executor has resolved the
+ * actual write targets, including MERGE and modifying CTEs. A start trigger
+ * still sees the old definition. A later write would precede the ALTER in WAL.
+ */
+static bool
+check_nested_writes(List *rtable, List *perms, bool report)
+{
+	if (prev_check_perms && !prev_check_perms(rtable, perms, report))
+		return false;
+
+	foreach_node(RTEPermissionInfo, target, perms)
+	{
+		/* SELECT FOR UPDATE requests ACL_UPDATE but writes no columns. */
+		if (!(target->requiredPerms & ACL_INSERT) && bms_is_empty(target->updatedCols))
+			continue;
+		for (DDLCommand *outer = pending_ddl; outer; outer = outer->outer)
+		{
+			Relation	rel;
+			bool		changed;
+
+			if (!outer->alter || outer->relid != target->relid)
+				continue;
+			rel = table_open(outer->relid, NoLock);
+			changed = !equalTupleDescs(outer->alter->desc, RelationGetDescr(rel));
+			table_close(rel, NoLock);
+			if (changed)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot write to \"%s.%s\" before its ALTER is synchronized",
+								outer->schema, outer->table),
+						 errhint("Run the write as a separate statement after ALTER TABLE.")));
+		}
+	}
+	return true;
+}
+
 /* Keep ordinary commands and replay off the catalog lookup path. */
 static bool
 should_inspect_utility(Node *stmt, ProcessUtilityContext context)
@@ -6378,7 +6731,7 @@ should_inspect_utility(Node *stmt, ProcessUtilityContext context)
 		return false;
 
 	return IsA(stmt, CreateSubscriptionStmt) || IsA(stmt, AlterSubscriptionStmt) ||
-		IsA(stmt, TruncateStmt) || GetCommandLogLevel(stmt) == LOGSTMT_DDL;
+		IsA(stmt, TruncateStmt) || IsA(stmt, ReindexStmt) || GetCommandLogLevel(stmt) == LOGSTMT_DDL;
 }
 
 static void
@@ -6412,12 +6765,24 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		}
 	}
 
-	/* Install the object hook only while core processes cascading drops. */
-	if (cmd.stmt && !cascade_command && is_cascading_drop(cmd.stmt))
+	if (cmd.relid || cmd.renaming_schema || cmd.after == sync_subscription_post ||
+		(cmd.stmt && !cascade_command && is_cascading_drop(cmd.stmt)))
 	{
-		cascade_command = &cmd;
-		prev_object_access_hook = object_access_hook;
-		object_access_hook = guard_cascade;
+		bool		watch_writes = cmd.alter && ExecutorCheckPerms_hook != check_nested_writes;
+
+		cmd.outer = pending_ddl;
+		pending_ddl = &cmd;
+		if (watch_writes)
+		{
+			prev_check_perms = ExecutorCheckPerms_hook;
+			ExecutorCheckPerms_hook = check_nested_writes;
+		}
+		if (!cascade_command && is_cascading_drop(cmd.stmt))
+		{
+			cascade_command = &cmd;
+			prev_object_access_hook = object_access_hook;
+			object_access_hook = guard_cascade;
+		}
 		PG_TRY();
 		{
 			next(pstmt, queryString, readOnlyTree, context,
@@ -6425,14 +6790,26 @@ ddlsync_ProcessUtility(PlannedStmt *pstmt, const char *queryString,
 		}
 		PG_FINALLY();
 		{
-			object_access_hook = prev_object_access_hook;
-			cascade_command = NULL;
+			if (cascade_command == &cmd)
+			{
+				object_access_hook = prev_object_access_hook;
+				cascade_command = NULL;
+			}
+			if (watch_writes)
+				ExecutorCheckPerms_hook = prev_check_perms;
+			pending_ddl = cmd.outer;
 		}
 		PG_END_TRY();
 	}
 	else
 		next(pstmt, queryString, readOnlyTree, context,
 			 params, queryEnv, dest, qc);
+
+	if (cmd.missing && OidIsValid(RangeVarGetRelid(cmd.missing, NoLock, true)))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("relation \"%s\" became visible during DDL", cmd.missing->relname),
+				 errhint("Make the relation visible before issuing the statement.")));
 
 	if (cmd.after != NULL || cmd.routes)
 	{

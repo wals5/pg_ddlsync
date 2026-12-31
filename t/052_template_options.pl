@@ -36,8 +36,29 @@ for my $option (@features, 'all')
 		my %has = map { $_ => ($option eq $_ || $option eq 'all' ? $include : !$include) }
 		  @features;
 		my $id = $has{identity} ? 'DEFAULT' : 9;
+		$a->query_safe("CREATE TABLE $table (LIKE prototype $mode $option)");
+		# PG19 copies the bounds via LIKE, but creates a bigint sequence
+		# for this integer column. Check the mismatch before aligning it.
+		my $seq = "${table}_id_seq";
+		my $definition = "SELECT seqtypid::regtype, seqmax FROM pg_sequence
+			WHERE seqrelid='$seq'::regclass";
+		if ($has{identity})
+		{
+			if ($option eq 'identity')
+			{
+				is($a->query_safe($definition), 'bigint|2147483647', 'FORM-08.identity@copied');
+				my ($rc, undef, $err) = $pub->psql('postgres',
+					"\\set VERBOSITY verbose\nSELECT ddlsync.register_table('$table')");
+				ok($rc && $err =~ /0A000:.*identity sequence.*$seq/, 'FORM-08.identity@error')
+				  or diag $err;
+				is($a->query_safe(qq{
+SELECT count(*) FROM ddlsync.managed_tables WHERE relid='$table'::regclass;
+SELECT count(*) FROM ddlsync.ddl_channel WHERE table_name='$table'}),
+					"0\n0", 'FORM-08.identity@rollback');
+			}
+			$a->query_safe("ALTER SEQUENCE $seq AS integer");
+		}
 		$a->query_safe(qq{
-CREATE TABLE $table (LIKE prototype $mode $option);
 SELECT ddlsync.register_table('$table');
 INSERT INTO $table (id, qty) VALUES ($id, 4);
 });
@@ -61,6 +82,8 @@ SELECT id, qty, sku, total FROM $table};
 			delete @has{qw(compression statistics storage)} if $session == $b;
 			my $flags = join('|', map { $has{$_} ? 't' : 'f' } @features);
 			my $node = $session == $a ? 'pub' : 'sub';
+			is($session->query_safe($definition), 'integer|2147483647', "FORM-08.identity\@aligned-$node")
+			  if $option eq 'identity' && $include;
 			is($session->query_safe($check, verbose => 0), "$flags\n$row", "$case-$node $mode $option");
 		}
 	}

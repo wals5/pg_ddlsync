@@ -32,6 +32,7 @@ WITNESS = {
     "channel_toast_am": "CHAN-01.indexed@storage",
     "check_early_index_refs": "DEP-13.domain@error",
     "check_inheritance_peers": "BOUND-02.create@error",
+    "check_nested_writes": "CON-29.update@error",
     "check_truncate_acl": "TX-06.denied@diagnostic",
     "collect_rebuild_context": "DEP-14.check-float@error",
     "compare_enum_types": "DEP-03.expression@retry",

@@ -33,6 +33,14 @@ CROSS JOIN LATERAL (
     WITH RECURSIVE attrs AS (
         SELECT * FROM pg_attribute
         WHERE attrelid = c.oid AND attnum > 0 AND NOT attisdropped
+    ), owned_sequences AS (
+        -- A converted serial column can own both an old sequence and its identity.
+        SELECT a.attnum, a.attname, dep.deptype, s.*
+        FROM attrs a JOIN pg_depend dep
+          ON dep.refclassid = 'pg_class'::regclass AND dep.refobjid = a.attrelid
+         AND dep.refobjsubid = a.attnum AND dep.classid = 'pg_class'::regclass
+         AND dep.objsubid = 0 AND dep.deptype IN ('a', 'i')
+        JOIN pg_sequence s ON s.seqrelid = dep.objid
     ), table_exprs AS (
         SELECT 'pg_attrdef'::regclass AS classid, oid, adbin::text AS expr
         FROM pg_attrdef WHERE adrelid = c.oid
@@ -119,12 +127,7 @@ CROSS JOIN LATERAL (
     FROM attrs a
     JOIN pg_type t ON t.oid = a.atttypid
     LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum
-    -- A converted serial column can still own its old sequence.
-    LEFT JOIN (pg_depend dep JOIN pg_sequence s ON s.seqrelid = dep.objid)
-        ON a.attidentity <> '' AND dep.deptype = 'i'
-        AND dep.refclassid = 'pg_class'::regclass AND dep.refobjid = a.attrelid
-        AND dep.refobjsubid = a.attnum AND dep.classid = 'pg_class'::regclass
-        AND dep.objsubid = 0
+    LEFT JOIN owned_sequences s ON a.attidentity <> '' AND s.attnum = a.attnum AND s.deptype = 'i'
     CROSS JOIN LATERAL (VALUES
         ('type', format_type(a.atttypid, a.atttypmod)),
         ('comment', col_description(a.attrelid, a.attnum)),
@@ -134,6 +137,7 @@ CROSS JOIN LATERAL (
         ('collation', nullif(a.attcollation, 0)::regcollation::text),
         ('identity', CASE a.attidentity WHEN 'a' THEN 'always' WHEN 'd' THEN 'by default' END),
         ('identity sequence', s.seqrelid::regclass::text),
+        ('identity sequence type', s.seqtypid::regtype::text),
         ('identity start', s.seqstart::text),
         ('identity increment', s.seqincrement::text),
         ('identity minvalue', s.seqmin::text),
@@ -143,6 +147,20 @@ CROSS JOIN LATERAL (
         (CASE a.attgenerated WHEN 's' THEN 'generated stored' WHEN 'v' THEN 'generated virtual'
               ELSE 'default' END, pg_get_expr(ad.adbin, ad.adrelid))
     ) p(key, val)
+    UNION ALL
+    SELECT 'sequence ' || s.seqrelid::regclass::text, p.key, p.val
+    FROM owned_sequences s
+    CROSS JOIN LATERAL (VALUES
+        ('owned by', quote_ident(s.attname)),
+        ('type', s.seqtypid::regtype::text),
+        ('start', s.seqstart::text),
+        ('increment', s.seqincrement::text),
+        ('minvalue', s.seqmin::text),
+        ('maxvalue', s.seqmax::text),
+        ('cache', s.seqcache::text),
+        ('cycle', s.seqcycle::text)
+    ) p(key, val)
+    WHERE s.deptype = 'a'
     UNION ALL
     SELECT 'type ' || ty.oid::regtype::text, p.key, p.val
     FROM pg_type ty
@@ -189,8 +207,9 @@ CROSS JOIN LATERAL (
         SELECT '"default"'::regcollation::oid FROM expressions
         WHERE strpos(expr, format(' :collOid %s ', '"default"'::regcollation::oid)) > 0
            OR strpos(expr, format(' :opcollid 0 :inputcollid %s ', '"default"'::regcollation::oid)) > 0
-           -- ANY/ALL and LEAST/GREATEST also compare their inputs.
-           OR expr COLLATE "C" ~ format(' :(useOr (true|false)|minmaxcollid [0-9]+) :inputcollid %s ',
+           -- Functions such as lower() use the input collation even when
+           -- the generated column has an explicit output collation.
+           OR expr COLLATE "C" ~ format(' :(useOr (true|false)|minmaxcollid [0-9]+|funccollid [0-9]+) :inputcollid %s ',
                                         '"default"'::regcollation::oid)
            -- A row comparison has one input collation per pair of fields.
            OR expr COLLATE "C" ~ format(' :inputcollids [(]o( [0-9]+)* %s[ )]',

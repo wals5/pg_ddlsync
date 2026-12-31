@@ -401,6 +401,41 @@ FROM pg_database WHERE datname = current_database()});
 	is($left, $right, 'LOCALE-07.rules@fixed-report a fixed collation gives matching reports');
 };
 
+subtest 'LOCALE-08 function input collation' => sub {
+	plan skip_all => 'requires ICU' unless check_pg_config('#define USE_ICU 1');
+	my @dbs = qw(en tr);
+	for my $db (@dbs)
+	{
+		target("CREATE DATABASE $db TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE '$db'");
+		$sub->safe_psql($db, q{
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+SET pg_ddlsync.require_ready_slot = off;
+CREATE TABLE docs(id int PRIMARY KEY,
+    code text COLLATE "C" GENERATED ALWAYS AS (lower(chr(id+72))) STORED);
+CREATE TABLE fixed(id int PRIMARY KEY,
+    code text COLLATE "C" GENERATED ALWAYS AS (lower(chr(id+72) COLLATE "C")) STORED);
+CREATE TABLE counts(id int PRIMARY KEY, val int GENERATED ALWAYS AS (abs(id)) STORED);
+SELECT ddlsync.register_table('docs');
+SELECT ddlsync.register_table('fixed');
+SELECT ddlsync.register_table('counts');
+INSERT INTO docs(id) VALUES (1);
+INSERT INTO fixed(id) VALUES (1)});
+	}
+	my $both = sub { my ($sql) = @_; return map { $sub->safe_psql($_, $sql) } @dbs };
+	my $bytes = q{SELECT encode(convert_to(code,'UTF8'),'hex') FROM};
+	is_deeply([$both->("$bytes docs")], ['69', 'c4b1'], 'LOCALE-08.lower@values');
+	my ($en, $tr) = $both->("\\set table public.docs\n\\i tools/schema.sql");
+	like($tr, qr/collation \\"default\\".*locale\\": \\"tr\\"/, 'LOCALE-08.lower@locale');
+	isnt($tr, $en, 'LOCALE-08.lower@report');
+	is_deeply([$both->("$bytes fixed")], ['69', '69'], 'LOCALE-08.lower@fixed-values');
+	for my $table (qw(fixed counts))
+	{
+		my ($a, $b) = $both->("\\set table public.$table\n\\i tools/schema.sql");
+		is($b, $a, "LOCALE-08.lower\@$table");
+	}
+};
+
 $sub->stop;
 $pub->stop;
 done_testing();
