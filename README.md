@@ -221,11 +221,15 @@ Changing a filter affects future delivery. [Reconcile missed changes](docs/opera
 
 Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
 
+For a virtual column, PostgreSQL 19 compares this setting across all publications of the table in **one subscription** that sends row changes. Different subscriptions may use different settings. pg_ddlsync checks publication lists reported by active senders during registration, ALTER and publication changes. Creating or renaming a publication can affect a subscription that already lists its name. Recheck the settings when combining publications on a subscriber or reconnecting an offline subscription. The publisher cannot see an offline subscriber's publication list.
+
 If any publication sends updates or deletes, keep generated columns out of the replica identity. This rules out `REPLICA IDENTITY FULL` on tables with stored or virtual generated columns. Use an ordinary primary key or a suitable unique index. A generated column in `INCLUDE` is fine. Insert-only publications can still use FULL. Switch keys before enabling updates or deletes.
 
 Registration, managed ALTER and publication changes check this rule. A relay checks the final key before committing a replayed transaction, so switching away from FULL and adding a generated column can share one ALTER. Publishing updates or deletes for a schema or all tables can hold read locks on affected registered tables until commit. Keep those publication changes short.
 
 Adding a stored generated column locally or replaying the addition on a relay can wait for a concurrent publication change. The lock on the extension object covers the database and is acquired before looking up the table, so even a stored addition on an unregistered table can wait. Ordinary and virtual column additions do not take this extra lock. If an incompatible publication commits first on a relay, the incoming transaction stops there. Restore `publish_generated_columns = 'none'` on the publication named in the error, then enable the incoming subscription if it disabled itself. Verify the new column and the next row on the downstream node.
+
+Schema-wide and all-table publication changes and changes to `publish` or `publish_generated_columns` can queue behind one another before they lock tables. Explicit additions can wait for these changes. On a relay, registration of a pre-existing table waits for explicit additions involving that table. Removing an explicit member still checks for lost routes, without taking a replica key lock on each retained table.
 
 Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the [same build of pg_ddlsync](#installation) on every node.
 

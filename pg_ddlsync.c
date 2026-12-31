@@ -2213,6 +2213,8 @@ check_publication_member(Oid relid, const Publication *pub)
 	check_generated_columns(relid, pub);
 }
 
+static void check_virtual_publications(List *members);
+
 static List *
 relation_pubnames(Oid relid, bool validate)
 {
@@ -2237,7 +2239,11 @@ relation_pubnames(Oid relid, bool validate)
 			names = lappend(names, name);
 	}
 	if (validate && names)
+	{
 		check_replica_key(relid, MyLogicalRepWorker != NULL);
+		if (list_length(names) > 1)
+			check_virtual_publications(list_make1_oid(relid));
+	}
 	return names;
 }
 
@@ -3052,10 +3058,15 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 
 		bootstrap_sql = parse_register_payload(event->sql, &pub_is_empty, &col_sig);
 
-		/* Even an existing, unmapped table needs a stable schema name. */
+		/*
+		 * Match publisher lock order. On a pre-existing table, conflict
+		 * with an explicit publication ADD before checking membership.
+		 * Ordinary readers and writers can still use the table.
+		 */
+		lock_publication_change(RowExclusiveLock);
 		nspoid = lock_schema_by_name(event->schema, AccessShareLock, true);
 		relid = OidIsValid(nspoid)
-			? lock_event_table(event, AccessShareLock) : InvalidOid;
+			? lock_event_table(event, ShareUpdateExclusiveLock) : InvalidOid;
 
 		if (!OidIsValid(relid))
 		{
@@ -3116,7 +3127,6 @@ apply_event(Relation channel, TupleTableSlot *slot, DDLEvent *event,
 			table_close(subrel, NoLock);
 		}
 
-		lock_publication_change(RowExclusiveLock);
 		forward_pubs = relation_pubnames(relid, true);
 		if (needs_mapping)
 		{
@@ -3499,10 +3509,11 @@ find_walsnd_state_by_pid(pid_t target_pid, WalSndState *state_out)
 /*
  * Verify that pgoutput slots are persistent, active and streaming. For
  * explicitly scoped migrations an unlisted inactive slot can be ignored.
- * Never accept a new sender in the pre-slot startup window.
+ * Never accept a new sender in the pre-slot startup window. When inspecting
+ * live publication combinations only, do not require offline slots to start.
  */
 static ReadyStream *
-ready_replication_streams(int *count, List *required)
+ready_replication_streams(int *count, List *required, bool active_only)
 {
 	ReadyStream *streams;
 	int			ready_slots = 0;
@@ -3540,7 +3551,7 @@ ready_replication_streams(int *count, List *required)
 		if (persistency != RS_PERSISTENT || active_proc == INVALID_PROC_NUMBER)
 		{
 			/* With explicit destinations, unrelated offline slots can wait. */
-			if (required && !str_list_member(required, sname))
+			if (active_only || (required && !str_list_member(required, sname)))
 				continue;
 			strlcpy(unready_slot, sname, sizeof(unready_slot));
 			break;
@@ -3549,8 +3560,11 @@ ready_replication_streams(int *count, List *required)
 		streams[ready_slots].pid = GetPGProcByNumber(active_proc)->pid;
 		namestrcpy(&streams[ready_slots].slot, sname);
 		if (!find_walsnd_state_by_pid(streams[ready_slots].pid, &ws_state) ||
-			ws_state != WALSNDSTATE_STREAMING)
+			(ws_state != WALSNDSTATE_STREAMING &&
+			 !(active_only && ws_state == WALSNDSTATE_CATCHUP)))
 		{
+			if (active_only)
+				continue;
 			has_unready_walsnd = true;
 			break;
 		}
@@ -3565,7 +3579,7 @@ ready_replication_streams(int *count, List *required)
 						unready_slot),
 				 errhint("Wait until all subscriptions are enabled, synced, and streaming, then retry.")));
 
-	if (!has_unready_walsnd)
+	if (!active_only && !has_unready_walsnd)
 	{
 		for (i = 0; i < max_wal_senders; i++)
 		{
@@ -3612,6 +3626,75 @@ ready_replication_streams(int *count, List *required)
 	}
 	*count = ready_slots;
 	return streams;
+}
+
+/*
+ * pgoutput checks publish_generated_columns for virtual columns too, but
+ * only among publications combined by a single stream carrying row changes.
+ */
+static void
+check_virtual_publications(List *members)
+{
+	ReadyStream *streams = NULL;
+	int			count = 0;
+
+	foreach_oid(relid, members)
+	{
+		List	   *puboids = relation_all_puboids(relid);
+		List	   *stored = NIL;
+		List	   *none = NIL;
+		List	   *writes = NIL;
+		Relation	rel;
+		TupleConstr *constr;
+		bool		has_virtual;
+
+		if (list_length(puboids) < 2)
+			continue;
+		foreach_oid(pubid, puboids)
+		{
+			Publication *pub = GetPublication(pubid);
+
+			if (pub->pubgencols_type == PUBLISH_GENCOLS_STORED)
+				stored = lappend(stored, pub->name);
+			else
+				none = lappend(none, pub->name);
+			if (pub->pubactions.pubinsert || pub->pubactions.pubupdate || pub->pubactions.pubdelete)
+				writes = lappend(writes, pub->name);
+		}
+		if (!stored || !none || !writes)
+			continue;
+
+		/* A concurrent virtual addition must see the settings after commit. */
+		rel = try_table_open(relid, AccessShareLock);
+		if (!rel)
+			continue;
+		constr = RelationGetDescr(rel)->constr;
+		has_virtual = constr && constr->has_generated_virtual;
+		table_close(rel, NoLock);
+		if (!has_virtual)
+			continue;
+
+		/* Parse the active senders just once for a whole publication. */
+		if (!streams)
+			streams = ready_replication_streams(&count, NIL, true);
+		for (int i = 0; i < count; i++)
+		{
+			List	   *pubs = streams[i].pubs;
+			const char *first = common_publication(stored, pubs);
+			const char *second = common_publication(none, pubs);
+
+			if (first && second && common_publication(writes, pubs))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("conflicting publish_generated_columns settings for table \"%s.%s\" on logical replication slot \"%s\"",
+								get_namespace_name(get_rel_namespace(relid)), get_rel_name(relid),
+								NameStr(streams[i].slot)),
+						 errdetail("Publication \"%s\" uses stored and \"%s\" uses none.", first, second),
+						 errhint("Use the same setting for all publications of this table in one subscription.")));
+		}
+	}
+	if (streams)
+		pfree(streams);
 }
 
 /* pgoutput combines actions only within one stream for this table. */
@@ -3722,7 +3805,7 @@ check_replication_streams(List *table_pubs, bool require_match,
 						  List *required, List **observed)
 {
 	int			count;
-	ReadyStream *streams = ready_replication_streams(&count, required);
+	ReadyStream *streams = ready_replication_streams(&count, required, false);
 	bool		covered = check_stream_routes(streams, count, table_pubs,
 											 require_match, required, observed);
 
@@ -5302,7 +5385,7 @@ migration_xact(XactEvent event, void *arg)
 					required = lappend(required, slot);
 			}
 		}
-		streams = ready_replication_streams(&count, required);
+		streams = ready_replication_streams(&count, required, false);
 		for (MigrationRoute *r = pending_routes; r; r = r->next)
 			check_stream_routes(streams, count, r->pubs, true, r->slots, NULL);
 		pfree(streams);
@@ -5579,6 +5662,10 @@ check_publication_routes(DDLCommand *cmd)
 	int			count = 0;
 	ListCell   *lc;
 
+	/* A subscription can already list the new publication name. */
+	if (IsA(cmd->stmt, RenameStmt))
+		check_virtual_publications(cmd->prune);
+
 	foreach(lc, cmd->routes)
 	{
 		PublicationRoute *route = lfirst(lc);
@@ -5603,7 +5690,7 @@ check_publication_routes(DDLCommand *cmd)
 
 		/* A surviving publication must reach every affected stream. */
 		if (retained && !streams)
-			streams = ready_replication_streams(&count, NIL);
+			streams = ready_replication_streams(&count, NIL, false);
 		for (i = 0; i < count; i++)
 		{
 			const char *previous = common_publication(streams[i].pubs, route->names);
@@ -6035,12 +6122,18 @@ finish_publication(DDLCommand *cmd)
 	Publication *pub = GetPublicationByName(cmd->publication, false);
 	AlterPublicationStmt *alter = IsA(cmd->stmt, AlterPublicationStmt)
 		? castNode(AlterPublicationStmt, cmd->stmt) : NULL;
-	bool		keys = (!alter || !alter->options || find_defelem(alter->options, "publish")) &&
+	List	   *options = alter ? alter->options : NIL;
+	bool		actions = !options || find_defelem(options, "publish");
+	bool		keys = actions &&
 		(pub->pubactions.pubupdate || pub->pubactions.pubdelete);
-	bool		implicit = keys || pub->pubgencols_type == PUBLISH_GENCOLS_STORED;
+	bool		generated = actions || find_defelem(options, "publish_generated_columns");
 	List	   *members = NIL;
 
 	check_core_objects(cmd->channel, cmd->registry);
+
+	/* DROP only removes coverage. check_publication_routes checks that loss. */
+	if (alter && alter->action == AP_DropObjects)
+		return;
 
 	/* Core already holds the explicit targets. Leave existing members alone. */
 	if (alter && alter->action == AP_AddObjects && alter->pubobjects &&
@@ -6055,37 +6148,38 @@ finish_publication(DDLCommand *cmd)
 		}
 	}
 	else
-		members = managed_publication_members(cmd->registry, pub, implicit);
+		members = managed_publication_members(cmd->registry, pub, generated);
 	foreach_oid(relid, members)
 	{
 		check_publication_member(relid, pub);
 		if (keys)
 			check_replica_key(relid, false);
 	}
+	if (generated)
+		check_virtual_publications(members);
 }
 
 static void
 prepare_publication(DDLCommand *cmd, const char *name, bool all_tables,
 					List **objects, List *options)
 {
-	DefElem    *gencols = find_defelem(options, "publish_generated_columns");
-	bool		stored = gencols && gencols->arg &&
-		pg_strcasecmp(defGetString(gencols), "stored") == 0;
-	bool		serialize;
+	AlterPublicationStmt *alter = IsA(cmd->stmt, AlterPublicationStmt)
+		? castNode(AlterPublicationStmt, cmd->stmt) : NULL;
+	bool		adding = *objects && (!alter || alter->action == AP_AddObjects);
+	bool		implicit = all_tables || (adding && includes_publication_schema(*objects));
+	bool		settings = alter && (find_defelem(options, "publish_generated_columns") ||
+									find_defelem(options, "publish"));
 
 	/*
-	 * Core locks explicit tables. Serialize implicit membership and
-	 * publication options with registration before taking table locks.
-	 * SET and DROP membership already serialize route changes.
+	 * Take a self-conflicting lock before core locks any tables. Two schema
+	 * publication creators can otherwise deadlock upgrading at registration.
+	 * Both CREATE FOR TABLE and ADD TABLE can add a table to a stream.
+	 * Serialize them with option changes. SET and DROP already lock routes.
 	 */
-	if (IsA(cmd->stmt, CreatePublicationStmt))
-		serialize = includes_publication_schema(*objects);
-	else
-		serialize = stored || find_defelem(options, "publish") ||
-			(castNode(AlterPublicationStmt, cmd->stmt)->action == AP_AddObjects &&
-			 includes_publication_schema(*objects));
-	if (all_tables || serialize)
-		lock_publication_change(ShareLock);
+	if (implicit || settings)
+		lock_publication_change(ShareRowExclusiveLock);
+	else if (adding)
+		lock_publication_change(RowExclusiveLock);
 
 	if (all_tables)
 	{

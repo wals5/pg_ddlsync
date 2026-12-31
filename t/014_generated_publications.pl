@@ -87,4 +87,88 @@ for my $table ('invoice', 'orders')
 
 $sub->stop;
 $pub->stop;
+
+# pgoutput compares the settings of publications combined in one stream
+# even when a virtual column is never sent. A separate stream is independent.
+my $a = node('source', qq{
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+CREATE PUBLICATION second FOR ALL TABLES WITH $stored;
+CREATE PUBLICATION extra WITH $stored;
+CREATE PUBLICATION separate FOR ALL TABLES WITH $stored});
+my $b = node('combined');
+my $c = node('independent');
+subscribe($a, $b, 'combined', 'p_ddl, p_biz, second, extra');
+subscribe($a, $c, 'independent', 'p_ddl, separate');
+my $virtual = 'total int GENERATED ALWAYS AS (qty * 2) VIRTUAL';
+my $add = "ALTER TABLE orders ADD $virtual";
+my $none = q{(publish_generated_columns = 'none')};
+$a->safe_psql('postgres', qq{
+CREATE TABLE invoice(id int PRIMARY KEY, qty int, $virtual);
+CREATE TABLE orders(id int PRIMARY KEY, qty int);
+SELECT ddlsync.register_table('orders');
+INSERT INTO orders VALUES (1, 1)});
+$a->wait_for_catchup('combined');
+
+sub conflict
+{
+	my ($key, $ddl) = @_;
+	my ($rc, undef, $err) = $a->psql('postgres',
+		"\\set VERBOSITY verbose\nBEGIN; $ddl; ROLLBACK");
+	ok($rc && $err =~ /0A000:.*publish_generated_columns.*combined/,
+		"MIX-31.$key\@error") or diag($err || "accepted $ddl");
+}
+
+conflict('registration', "SELECT ddlsync.register_table('invoice')");
+conflict('column', $add);
+$a->safe_psql('postgres', "ALTER PUBLICATION p_biz SET $stored");
+conflict('none', "$add; ALTER PUBLICATION second SET $none");
+$a->safe_psql('postgres', qq{
+ALTER PUBLICATION p_biz SET $none;
+ALTER PUBLICATION second SET $none;
+$add});
+conflict('stored', "ALTER PUBLICATION second SET $stored");
+conflict('membership', 'ALTER PUBLICATION extra ADD TABLE orders');
+
+# Either change alone is valid. The pair would put two settings in combined.
+$a->safe_psql('postgres', qq{
+ALTER PUBLICATION second SET ALL TABLES EXCEPT (TABLE orders);
+ALTER PUBLICATION extra SET $none});
+sub concurrent_membership
+{
+	my ($key, $ddl) = @_;
+	my $holder = $a->background_psql('postgres');
+	my $pid = $holder->query_safe("BEGIN; $ddl; SELECT pg_backend_pid()");
+	my $other = $a->background_psql('postgres', on_error_stop => 0);
+	my $other_pid = $other->query_safe('SELECT pg_backend_pid()');
+	$other->query_until(qr/starting/,
+		"\\echo starting\nBEGIN; ALTER PUBLICATION p_biz SET $stored;\n");
+	my $wait = "$pid = ANY(pg_blocking_pids($other_pid))";
+	$a->poll_query_until('postgres', qq{
+SELECT $wait OR (state LIKE 'idle%' AND query LIKE 'ALTER PUBLICATION%')
+FROM pg_stat_activity WHERE pid=$other_pid}) or die 'option change stalled';
+	is($a->safe_psql('postgres', "SELECT $wait"), 't', "MIX-31.$key\@wait");
+	$holder->query_safe('COMMIT');
+	like(scalar $other->query(q{\echo :SQLSTATE :LAST_ERROR_MESSAGE}),
+		qr/0A000 .*publish_generated_columns.*combined/, "MIX-31.$key\@error");
+	$other->query('ROLLBACK');
+	$_->quit for ($holder, $other);
+}
+concurrent_membership('concurrent', 'ALTER PUBLICATION extra ADD TABLE orders');
+
+# Subscriptions follow names even while the publication is absent.
+$a->safe_psql('postgres', qq{
+DROP PUBLICATION extra;
+CREATE PUBLICATION parked FOR TABLE orders WITH $stored});
+conflict('rename', 'ALTER PUBLICATION parked RENAME TO extra');
+concurrent_membership('create', 'CREATE PUBLICATION extra FOR TABLE orders');
+
+$a->safe_psql('postgres', 'INSERT INTO orders VALUES (2, 2)');
+for my $target ([$b, 'combined'], [$c, 'independent'])
+{
+	my ($node, $slot) = @$target;
+	$a->wait_for_catchup($slot);
+	is($node->safe_psql('postgres', 'TABLE orders ORDER BY id'), "1|1|2\n2|2|4",
+		"MIX-31.$slot\@rows");
+}
+$_->stop for ($c, $b, $a);
 done_testing();
