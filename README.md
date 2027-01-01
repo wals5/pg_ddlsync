@@ -38,6 +38,8 @@ In PostgreSQL, a **table access method (Table AM)** is a table's storage engine.
 
 **pg_ddlsync 2.0.0 uses DDL protocol 2** with a fixed monetary format. Builds using protocol 1, including releases 1.0.0 and 1.1.0, require a [coordinated restart](./docs/validation.md#upgrade-rehearsal). Pause writes and migrations. Drain registration, refresh and DDL events on every hop using the old binaries. Install the same build on all nodes and restart them before resuming replication. Replay stops on a protocol mismatch. The SQL extension version remains `1.0`. No `ALTER EXTENSION UPDATE` is needed.
 
+**Upgrading an existing database, including 2.0.0?** Before resuming replication, [check the old publication definitions](./docs/operations.md#upgrade-existing-publications) on every node. A binary upgrade leaves existing publications in place. The migration script previews changes by default.
+
 On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
 
 ```sh

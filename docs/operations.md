@@ -140,6 +140,27 @@ WHERE schemaname = 'ddlsync' ORDER BY 1, 2;
 - For a new subscription to a populated table, create the matching table on the subscriber before subscribing and let PostgreSQL copy the data.
 - In both cases, [verify readiness](#before-registration) before calling `ddlsync.register_table` on the publisher.
 
+### Upgrade existing publications
+
+Replacing the binary leaves the SQL 1.0 installation in place. An older install, including 2.0.0, could inherit options from an empty `p_ddl` or install into a schema already published by another publication. A full restore can then fail with `publication "p_ddl" already exists` or `ddlsync.managed_tables must not be published`.
+
+Follow the [upgrade rehearsal](validation.md#upgrade-rehearsal). After restarting with the new build preloaded, keep writes, DDL and replication paused. Use a separate psql session as a database administrator in each database with pg_ddlsync installed, including subscribers and relays. From the extension source directory, preview the affected publications.
+
+```sh
+psql -X -d "$UPGRADE_DB" -f tools/upgrade_publications.sql
+```
+
+If both results are empty, skip the repair. Otherwise review the named publications and their subscribers. The first result identifies a channel that needs `publish_via_partition_root = false` or `publish_generated_columns = 'none'`. The second lists publications that include the entire `ddlsync` schema. Confirm that these streams should carry no tables from that schema. Keep a restore point before applying changes.
+
+```sh
+psql -X -d "$UPGRADE_DB" -v apply=on -f tools/upgrade_publications.sql
+psql -X -d "$UPGRADE_DB" -f tools/upgrade_publications.sql
+```
+
+The script uses a single transaction. It temporarily sets `pg_ddlsync.enabled` off in that transaction to issue native publication DDL. It resets only the two channel options and removes only the `ddlsync` schema membership from each affected publication. It preserves publication names, other members, registrations and channel history. It stops and rolls back if the extension is missing, the channel has an unexpected definition or removing the schema could drop a business table from a stream. Resolve such conflicts explicitly before retrying.
+
+Expect two empty results on the second preview. Verify [internal table membership](#existing-databases), business publication members and subscription mappings before resuming. Rehearse a [full publisher restore](#restore-a-publisher) on an isolated database using a **new** archive. An existing dump still contains the old declarations.
+
 ### Check an existing subscription
 
 Run this read-only inventory on the subscriber before changing any settings.
@@ -317,6 +338,8 @@ FROM public.invoice WHERE id IN (1, 2) ORDER BY id;
 A corrected default changes future inserts. Check for earlier backfill differences even if the reports now match.
 
 ## Restore a publisher
+
+After a binary upgrade, [check existing publications](#upgrade-existing-publications) before creating the archive.
 
 A full `pg_dump` includes registered tables by qualified name and preserves registration timestamps. PostgreSQL resolves the names to the new local OIDs. The dump omits historical channel rows. Restoring creates a new origin ID. The extension accepts the two redundant declarations of the insert-only `p_ddl` channel emitted by `pg_dump`.
 

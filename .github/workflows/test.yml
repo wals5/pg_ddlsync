@@ -30,11 +30,18 @@ jobs:
           path: postgres/contrib/pg_ddlsync
           persist-credentials: false
 
-      - name: Check out the previous release for the upgrade test
+      - name: Check out pg_ddlsync 1.1.0 for the protocol upgrade
         uses: actions/checkout@v6
         with:
           ref: e8a38480d47a22e603f7dbf8e1e0c28e28f36e2a # v1.1.0
           path: previous
+          persist-credentials: false
+
+      - name: Check out pg_ddlsync 2.0.0 for the publication upgrade
+        uses: actions/checkout@v6
+        with:
+          ref: a10c015fbe2bb84eb636f8c4410b16a8c78db8a5 # v2.0.0
+          path: v2
           persist-credentials: false
 
       - name: Install build and test dependencies
@@ -49,15 +56,20 @@ jobs:
           ./configure --prefix="$RUNNER_TEMP/previous" --enable-cassert --enable-tap-tests --with-libxml --without-readline --with-icu
           make -j"$(nproc)"
 
-      - name: Install the previous release with the same PostgreSQL build
+      - name: Install both releases with the same PostgreSQL build
         run: |
           make -s -C postgres -j"$(nproc)" install
+          cp -a "$RUNNER_TEMP/previous" "$RUNNER_TEMP/v2"
           make -s -C previous PG_CONFIG="$RUNNER_TEMP/previous/bin/pg_config" install
+          make -s -C v2 PG_CONFIG="$RUNNER_TEMP/v2/bin/pg_config" install
           echo "PG_DDLSYNC_PREVIOUS_INSTALL=$RUNNER_TEMP/previous" >> "$GITHUB_ENV"
+          echo "PG_DDLSYNC_V2_INSTALL=$RUNNER_TEMP/v2" >> "$GITHUB_ENV"
 
       - name: Run SQL and TAP tests and match entry points to passing matrix observations
         working-directory: postgres/contrib/pg_ddlsync
         run: |
+          test -x "$PG_DDLSYNC_PREVIOUS_INSTALL/bin/pg_ctl"
+          test -x "$PG_DDLSYNC_V2_INSTALL/bin/pg_ctl"
           trace=$(mktemp -d)
           make PG_CFLAGS="--coverage -O0 -fdump-ipa-cgraph=$trace/calls" SHLIB_LINK=--coverage pg_ddlsync.so
           GCOV_PREFIX="$trace" GCOV_PREFIX_STRIP=100 PERL5OPT="-I$PWD/.github/regress -MTrace" \
