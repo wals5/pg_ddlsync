@@ -403,8 +403,12 @@ lock_schema_by_name(const char *name, LOCKMODE mode, bool missing_ok)
 	return addr.objectId;
 }
 
+/*
+ * GetAllTablesPublications scans pg_publication.  Share the list across
+ * a batch and apply each table's exclusions separately.
+ */
 static List *
-relation_all_puboids(Oid relid)
+relation_all_puboids(Oid relid, List *alltables)
 {
 	List	   *allpubs;
 	List	   *pubs;
@@ -412,8 +416,7 @@ relation_all_puboids(Oid relid)
 	if (!OidIsValid(relid))
 		return NIL;
 
-	allpubs = list_difference_oid(GetAllTablesPublications(),
-								  GetRelationExcludedPublications(relid));
+	allpubs = list_difference_oid(alltables, GetRelationExcludedPublications(relid));
 	pubs = GetRelationIncludedPublications(relid);
 	pubs = list_concat_unique_oid(pubs,
 								  GetSchemaPublications(get_rel_namespace(relid)));
@@ -458,6 +461,7 @@ check_core_objects(Oid channel, Oid registry)
 {
 	Relation	chanrel;
 	Relation	regrel;
+	List	   *alltables;
 	List	   *pubs;
 	Publication *pub;
 	List	   *rels;
@@ -486,12 +490,13 @@ check_core_objects(Oid channel, Oid registry)
 				 errmsg("invalid ddlsync.managed_tables definition")));
 	table_close(regrel, AccessShareLock);
 
-	if (relation_all_puboids(registry) != NIL)
+	alltables = GetAllTablesPublications();
+	if (relation_all_puboids(registry, alltables) != NIL)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_OBJECT_DEFINITION),
 				 errmsg("ddlsync.managed_tables must not be published")));
 
-	pubs = relation_all_puboids(channel);
+	pubs = relation_all_puboids(channel, alltables);
 	if (list_length(pubs) != 1)
 		goto bad_pub;
 
@@ -725,22 +730,22 @@ find_incoming_ddlsync_sub(Oid ignore_subid)
  * -------------------------------------------------------------------------
  */
 static SysScanDesc
-begin_column_dependencies(Oid relid, AttrNumber attnum)
+begin_dependencies(Oid classid, Oid objid, int32 subid)
 {
 	Relation	depRel;
 	ScanKeyData key[3];
 
 	depRel = table_open(DependRelationId, AccessShareLock);
 	ScanKeyInit(&key[0], Anum_pg_depend_refclassid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(RelationRelationId));
+				F_OIDEQ, ObjectIdGetDatum(classid));
 	ScanKeyInit(&key[1], Anum_pg_depend_refobjid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
+				F_OIDEQ, ObjectIdGetDatum(objid));
 	ScanKeyInit(&key[2], Anum_pg_depend_refobjsubid, BTEqualStrategyNumber,
-				F_INT4EQ, Int32GetDatum(attnum));
+				F_INT4EQ, Int32GetDatum(subid));
 
 	/* A database or schema REINDEX needs dependencies on all relations. */
 	return systable_beginscan(depRel, DependReferenceIndexId, true, NULL,
-							  OidIsValid(relid) ? 3 : 1, key);
+							  OidIsValid(objid) ? 3 : 1, key);
 }
 
 static void
@@ -755,7 +760,7 @@ end_catalog_scan(SysScanDesc scan)
 static bool
 has_owned_sequence(Oid relid, AttrNumber attnum)
 {
-	SysScanDesc scan = begin_column_dependencies(relid, attnum);
+	SysScanDesc scan = begin_dependencies(RelationRelationId, relid, attnum);
 	HeapTuple	tup;
 	bool		found = false;
 
@@ -2255,30 +2260,37 @@ check_replica_key(Oid relid, bool defer)
 static void
 check_generated_columns(Oid relid, const Publication *pub)
 {
-	Relation	rel;
-	TupleDesc	desc;
-	int			i;
+	Relation	catalog;
+	ScanKeyData key;
+	SysScanDesc scan;
+	HeapTuple	tup;
 
 	if (pub->pubgencols_type != PUBLISH_GENCOLS_STORED)
 		return;
 
-	rel = try_table_open(relid, AccessShareLock);
-	if (!rel)
-		return;
-	desc = RelationGetDescr(rel);
-	for (i = 0; i < desc->natts; i++)
+	/*
+	 * A publication change can invalidate every relcache entry.  Look up
+	 * just the columns with expressions instead of reopening every table.
+	 */
+	LockRelationOid(relid, AccessShareLock);
+	catalog = table_open(AttrDefaultRelationId, AccessShareLock);
+	ScanKeyInit(&key, Anum_pg_attrdef_adrelid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(catalog, AttrDefaultIndexId, true, NULL, 1, &key);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
-		Form_pg_attribute att = TupleDescAttr(desc, i);
+		Form_pg_attrdef def = (Form_pg_attrdef) GETSTRUCT(tup);
 
-		if (!att->attisdropped && att->attgenerated == ATTRIBUTE_GENERATED_STORED)
+		if (get_attgenerated(relid, def->adnum) == ATTRIBUTE_GENERATED_STORED)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("publication \"%s\" would send stored generated values for table \"%s.%s\", column \"%s\"",
-							pub->name, get_namespace_name(RelationGetNamespace(rel)),
-							RelationGetRelationName(rel), NameStr(att->attname)),
+							pub->name, get_namespace_name(get_rel_namespace(relid)),
+							get_rel_name(relid), get_attname(relid, def->adnum, false)),
 					 errhint("Set publish_generated_columns = 'none' so the subscriber computes generated values locally.")));
 	}
-	table_close(rel, AccessShareLock);
+	end_catalog_scan(scan);
+	UnlockRelationOid(relid, AccessShareLock);
 }
 
 static void
@@ -2319,12 +2331,12 @@ check_publication_member(Oid relid, const Publication *pub)
 static void check_virtual_publications(List *members);
 
 static List *
-relation_pubnames(Oid relid, bool validate)
+publication_names(Oid relid, List *alltables, bool validate)
 {
 	List	   *names = NIL;
 	ListCell   *lc;
 
-	foreach(lc, relation_all_puboids(relid))
+	foreach(lc, relation_all_puboids(relid, alltables))
 	{
 		Oid			pubid = lfirst_oid(lc);
 		char	   *name;
@@ -2350,6 +2362,12 @@ relation_pubnames(Oid relid, bool validate)
 	return names;
 }
 
+static List *
+relation_pubnames(Oid relid, bool validate)
+{
+	return publication_names(relid, GetAllTablesPublications(), validate);
+}
+
 /* Explicit membership can use the registry index even on a large publisher. */
 static List *
 managed_publication_members(Oid registry, Publication *pub, bool include_implicit)
@@ -2359,11 +2377,13 @@ managed_publication_members(Oid registry, Publication *pub, bool include_implici
 
 	if (include_implicit && (pub->alltables || is_schema_publication(pub->oid)))
 	{
+		List	   *alltables = GetAllTablesPublications();
+
 		foreach(lc, read_managed_relids(registry))
 		{
 			Oid			relid = lfirst_oid(lc);
 
-			if (list_member_oid(relation_all_puboids(relid), pub->oid))
+			if (list_member_oid(relation_all_puboids(relid, alltables), pub->oid))
 				members = lappend_oid(members, relid);
 		}
 	}
@@ -2537,7 +2557,7 @@ capture_constraints(Oid relid, List *cmds, AlterTablePreInfo *info)
 			continue;
 		}
 
-		scan = begin_column_dependencies(relid, attnum);
+		scan = begin_dependencies(RelationRelationId, relid, attnum);
 		while (HeapTupleIsValid(tup = systable_getnext(scan)))
 		{
 			Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
@@ -3758,10 +3778,11 @@ check_virtual_publications(List *members)
 {
 	ReadyStream *streams = NULL;
 	int			count = 0;
+	List	   *alltables = members ? GetAllTablesPublications() : NIL;
 
 	foreach_oid(relid, members)
 	{
-		List	   *puboids = relation_all_puboids(relid);
+		List	   *puboids = relation_all_puboids(relid, alltables);
 		List	   *stored = NIL;
 		List	   *none = NIL;
 		List	   *writes = NIL;
@@ -4520,23 +4541,32 @@ prune_dropped_managed_relids(List *managed_relids)
 	}
 }
 
+/* Use the dependency index to visit only the target schema's objects. */
 static Oid
-find_managed_rel_in_schema(List *managed_relids, Oid nspoid)
+find_managed_rel_in_schema(Oid registry, Oid nspoid)
 {
-	ListCell   *lc;
+	SysScanDesc scan;
+	HeapTuple	tup;
+	Oid			hit = InvalidOid;
 
 	if (!OidIsValid(nspoid))
 		return InvalidOid;
 
-	foreach(lc, managed_relids)
+	scan = begin_dependencies(NamespaceRelationId, nspoid, 0);
+	while (HeapTupleIsValid(tup = systable_getnext(scan)))
 	{
-		Oid			mrelid = lfirst_oid(lc);
+		Form_pg_depend dep = (Form_pg_depend) GETSTRUCT(tup);
 
-		if (SearchSysCacheExists1(RELOID, ObjectIdGetDatum(mrelid)) &&
-			get_rel_namespace(mrelid) == nspoid)
-			return mrelid;
+		if (dep->classid == RelationRelationId && dep->objsubid == 0 &&
+			is_managed_relid(registry, dep->objid) &&
+			get_rel_namespace(dep->objid) == nspoid)
+		{
+			hit = dep->objid;
+			break;
+		}
 	}
-	return InvalidOid;
+	end_catalog_scan(scan);
+	return hit;
 }
 
 /* A standalone RESTART only changes sequence state. */
@@ -5823,6 +5853,7 @@ finish_rename(DDLCommand *cmd)
 static void
 remember_publication_routes(DDLCommand *cmd, List *publications)
 {
+	List	   *alltables;
 	ListCell   *lc;
 
 	lock_publication_change(ShareRowExclusiveLock);
@@ -5835,10 +5866,11 @@ remember_publication_routes(DDLCommand *cmd, List *publications)
 	else
 		cmd->prune = read_managed_relids(cmd->registry);
 
+	alltables = GetAllTablesPublications();
 	foreach(lc, cmd->prune)
 	{
 		Oid			relid = lfirst_oid(lc);
-		List	   *names = relation_pubnames(relid, false);
+		List	   *names = publication_names(relid, alltables, false);
 		PublicationRoute *route;
 
 		if (!names || (publications && !common_publication(names, publications)))
@@ -5856,6 +5888,7 @@ check_publication_routes(DDLCommand *cmd)
 {
 	ReadyStream *streams = NULL;
 	int			count = 0;
+	List	   *alltables = GetAllTablesPublications();
 	ListCell   *lc;
 
 	/* A subscription can already list the new publication name. */
@@ -5865,7 +5898,7 @@ check_publication_routes(DDLCommand *cmd)
 	foreach(lc, cmd->routes)
 	{
 		PublicationRoute *route = lfirst(lc);
-		List	   *names = relation_pubnames(route->relid, false);
+		List	   *names = publication_names(route->relid, alltables, false);
 		List	   *retained = NIL;
 		List	   *slots = NIL;
 		const char *removed = NULL;
@@ -5932,7 +5965,7 @@ prepare_rename(DDLCommand *cmd, RenameStmt *r)
 		/* Take RenameSchema's lock before scanning for new registrations. */
 		nspoid = lock_schema_by_name(r->subname, AccessExclusiveLock, false);
 		cmd->renaming_schema = nspoid;
-		hit = find_managed_rel_in_schema(read_managed_relids(cmd->registry), nspoid);
+		hit = find_managed_rel_in_schema(cmd->registry, nspoid);
 		if (OidIsValid(hit) && !subscriber_override(cmd, hit))
 			ereport_unsupported_managed_ddl(hit);
 		return;
@@ -6013,7 +6046,7 @@ definition_table(Oid classid, Oid objid)
 static void
 check_index_replacement(DDLCommand *cmd, Oid indexid, Oid namespaceid)
 {
-	SysScanDesc scan = begin_column_dependencies(indexid, 0);
+	SysScanDesc scan = begin_dependencies(RelationRelationId, indexid, 0);
 	HeapTuple	tup;
 
 	while (HeapTupleIsValid(tup = systable_getnext(scan)))
@@ -6232,9 +6265,7 @@ prepare_drop(DDLCommand *cmd, DropStmt *drop)
 		}
 		return;
 	}
-	if (drop->removeType == OBJECT_SCHEMA)
-		cmd->prune = read_managed_relids(cmd->registry);
-	else if (drop->removeType != OBJECT_PUBLICATION)
+	if (drop->removeType != OBJECT_SCHEMA && drop->removeType != OBJECT_PUBLICATION)
 		return;
 
 	foreach(lc, drop->objects)
@@ -6254,7 +6285,7 @@ prepare_drop(DDLCommand *cmd, DropStmt *drop)
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("cannot drop schema \"%s\" while pg_ddlsync is installed",
 								DDLSYNC_SCHEMA)));
-			hit = find_managed_rel_in_schema(cmd->prune, addr.objectId);
+			hit = find_managed_rel_in_schema(cmd->registry, addr.objectId);
 			if (OidIsValid(hit))
 				check_indirect_drop(cmd, hit);
 		}

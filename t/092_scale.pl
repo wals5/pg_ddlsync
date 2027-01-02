@@ -44,6 +44,32 @@ $pub->wait_for_catchup('scale');
 diag(sprintf('%d tables, %d data columns, write %.3fs, catch-up %.3fs',
 	$tables, $width, $written - $start, time - $written));
 
+# Count scans in the issuing backend so the checks do not depend on timing.
+my ($scans, $attrs) = split /\|/, $pub->safe_psql('postgres', q{
+BEGIN;
+ALTER PUBLICATION p_biz SET (publish_generated_columns = 'stored');
+SELECT pg_stat_get_xact_numscans('pg_publication'::regclass),
+       pg_stat_get_xact_tuples_returned('pg_attribute_relid_attnum_index'::regclass);
+ROLLBACK});
+cmp_ok($scans, '<', $tables,
+	'LOAD-05.source@publication changing one option avoids a publication scan per table');
+cmp_ok($attrs, '<', $tables * $width,
+	'LOAD-05.source@columns checking generated columns avoids loading every attribute');
+cmp_ok($pub->safe_psql('postgres', q{
+BEGIN;
+ALTER PUBLICATION p_biz SET (publish = 'insert');
+ALTER PUBLICATION p_biz SET ALL TABLES;
+SELECT pg_stat_get_xact_numscans('pg_publication'::regclass);
+ROLLBACK}), '<', $tables,
+	'LOAD-05.source@routes comparing old and new routes avoids a scan per table');
+is($pub->safe_psql('postgres', q{
+BEGIN;
+CREATE SCHEMA spare;
+ALTER SCHEMA spare RENAME TO renamed;
+SELECT pg_stat_get_xact_numscans('ddlsync.managed_tables'::regclass);
+ROLLBACK}), '0',
+	'LOAD-05.source@schema renaming an empty schema leaves the registry unscanned');
+
 my $fields = join(' AND ', map { "v$_ = %1\$s + $_" } 1 .. $width);
 for my $node ($pub, $sub)
 {

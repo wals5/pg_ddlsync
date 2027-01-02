@@ -23,7 +23,7 @@ sub reject
 
 my $formula = 'total int GENERATED ALWAYS AS (qty * 100) STORED';
 $pub->safe_psql('postgres', qq{
-CREATE TABLE invoice (id int PRIMARY KEY, qty int, $formula);
+CREATE TABLE invoice (id int PRIMARY KEY, qty int DEFAULT 1, $formula);
 CREATE TABLE orders (id int PRIMARY KEY, qty int);
 });
 reject(q{SELECT ddlsync.register_table('invoice')}, 'p_biz', 'invoice', 'MIX-12.registration');
@@ -51,6 +51,10 @@ SELECT pubgencols FROM pg_publication WHERE pubname = 'p_biz'}), 'n',
 	'MIX-12.change-publication@unchanged rolls back the incompatible option');
 reject("CREATE PUBLICATION p_other FOR TABLE invoice WITH $stored",
 	'p_other', 'invoice');
+$pub->safe_psql('postgres',
+	"CREATE PUBLICATION p_except FOR ALL TABLES EXCEPT (TABLE invoice) WITH $stored");
+reject('ALTER PUBLICATION p_except SET ALL TABLES', 'p_except', 'invoice');
+$pub->safe_psql('postgres', 'DROP PUBLICATION p_except');
 $pub->safe_psql('postgres', "CREATE PUBLICATION p_other WITH $stored");
 reject('ALTER PUBLICATION p_other ADD TABLE invoice', 'p_other', 'invoice');
 is($pub->safe_psql('postgres', q{

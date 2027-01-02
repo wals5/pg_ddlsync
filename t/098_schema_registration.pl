@@ -25,7 +25,8 @@ sub race
 	$id++;
 	my ($old, $new) = ("shop$id", "store$id");
 	$source //= $old;
-	my $create = "CREATE SCHEMA $old; CREATE TABLE $source.orders (id int PRIMARY KEY)";
+	my $create = "CREATE SCHEMA $old; CREATE TABLE $old.local_only (id int);
+CREATE TABLE $source.orders (id int PRIMARY KEY)";
 	my $register = "SELECT ddlsync.register_table('$source.orders')";
 	my $rename = "ALTER SCHEMA $old RENAME TO $new";
 	my $moved = "$new.orders";
