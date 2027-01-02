@@ -17,6 +17,34 @@ my $pub = PostgreSQL::Test::Cluster->new('pub');
 $pub->init(allows_streaming => 'logical');
 $pub->append_conf('postgresql.conf', "shared_preload_libraries = 'pg_ddlsync'");
 $pub->start;
+
+# A publication of the extension schema would pick up both internal tables
+# as soon as the extension creates them, even if the schema starts empty.
+$pub->safe_psql('postgres', 'CREATE DATABASE schema_conflict');
+$pub->safe_psql('schema_conflict', q{
+CREATE SCHEMA ddlsync;
+CREATE PUBLICATION bus FOR TABLES IN SCHEMA ddlsync});
+my ($failed, undef, $error) = $pub->psql('schema_conflict', 'CREATE EXTENSION pg_ddlsync');
+isnt($failed, 0, 'START-07.schema@reject');
+like($error, qr/\bbus\b/, 'START-07.schema@error');
+is($pub->safe_psql('schema_conflict', q{
+SELECT pubname FROM pg_publication JOIN pg_publication_namespace ON pnpubid=pg_publication.oid
+WHERE pnnspid='ddlsync'::regnamespace}), 'bus', 'START-07.schema@preserved');
+is($pub->safe_psql('schema_conflict', q{
+SELECT NOT EXISTS (SELECT FROM pg_extension WHERE extname='pg_ddlsync')
+   AND NOT EXISTS (SELECT FROM pg_publication WHERE pubname='p_ddl')
+   AND to_regclass('ddlsync.ddl_channel') IS NULL
+   AND to_regclass('ddlsync.managed_tables') IS NULL}), 't', 'START-07.schema@rollback');
+if ($failed)
+{
+	is($pub->safe_psql('schema_conflict', q{
+ALTER PUBLICATION bus DROP TABLES IN SCHEMA ddlsync;
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION normal FOR ALL TABLES;
+SELECT pubname, tablename FROM pg_publication_tables WHERE schemaname='ddlsync'}),
+		'p_ddl|ddl_channel', 'START-07.schema@retry');
+}
+
 $pub->safe_psql('postgres', qq{
 $tables
 INSERT INTO orders VALUES (1, 42);

@@ -28,9 +28,15 @@ After the full build and matrix check, run the same mutation checks as CI on Lin
 (cd contrib/pg_ddlsync && python3 .github/regress/mutations.py)
 ```
 
-The runner copies the temporary PostgreSQL installation and the extension sources into a private directory. Each selected TAP file must pass on the original code. A single edit must then make the named matrix observation fail in a completed test. A missing edit, compilation failure, timeout, missing observation or surviving edit fails the run. The normal test logs remain available.
+The runner copies the temporary PostgreSQL installation and the extension sources into a private directory. Each selected TAP file must pass on the original code. A single edit must then make every named matrix observation for that edit fail in a completed test. For example, weakening the relay table lock must break both the unmapped and already-mapped registration cases. A missing edit, compilation failure, timeout, missing observation or surviving edit fails the run. The normal test logs remain available.
 
 Add a small edit to `MUTATIONS` for a failure mechanism that could otherwise escape. Choose a check that observes the effect on a user, such as the value of a backfilled row or the binding of an identity sequence. Keep the edit unique and update it when refactoring the corresponding code. This sample measures detection of those particular errors only.
+
+### Checking concurrent changes
+
+A passing syntax comparison cannot tell which session went first. Declare the cases in the matrix separately from the TAP loops. For example, CON-21 requires eight cases from two ways to add a member, two orders and two transaction outcomes. Each case has separate observations for waiting, the second command's result and the final catalog state. Removing any one of those observations fails the matrix check even if every remaining assertion passes.
+
+Use `wait_for_ddl` in `t/DDLSync.pm` with a background psql session and the expected blocker's PID. It sends the statement, observes the blocker or an early finish, and leaves the session open for the caller to release the holder and read SQLSTATE. Only omit the PID for a queue where the immediate blocker can change. Also run a control that must finish while an unrelated lock is still held. On a relay, check the next write at the last subscriber.
 
 ## Crash recovery
 
@@ -83,14 +89,17 @@ Use a dedicated host with enough headroom for a slow subscriber's retained WAL. 
 
 ## Upgrade rehearsal
 
-CI installs pg_ddlsync 1.1.0 on the same PostgreSQL build in a separate prefix. To run the same-major binary replacement test locally, set `PG_DDLSYNC_PREVIOUS_INSTALL` to an absolute installation prefix containing a compatible previous PostgreSQL 19 build, its pg_ddlsync binary and the same 1.0 SQL catalog layout. Use matching build options and block sizes.
+CI installs pg_ddlsync 1.1.0 and 2.0.0 under separate prefixes using the same PostgreSQL 19 build. For a local rehearsal, point either or both variables at absolute installation prefixes with matching build options, block sizes and the 1.0 SQL catalog layout.
 
 ```sh
-PG_DDLSYNC_PREVIOUS_INSTALL=/path/to/previous/install \
-  make -C contrib/pg_ddlsync check PROVE_TESTS=t/062_build_upgrade.pl
+PG_DDLSYNC_PREVIOUS_INSTALL=/path/to/1.1.0 \
+PG_DDLSYNC_V2_INSTALL=/path/to/2.0.0 \
+  make -C contrib/pg_ddlsync check PROVE_TESTS="t/062_build_upgrade.pl t/111_upgrade_publications.pl"
 ```
 
-The test stops both temporary servers with the original binary, starts the same data directories with the current build and checks registration refresh, schema, generated values and a fresh migration. With a protocol 1 build, it queues a monetary backfill, confirms that protocol 2 refuses the old event, then restarts the old binaries to drain it. It compares the original amount with a new write after the upgrade. Install es_AR.UTF-8 or de_DE.UTF-8 to exercise decimal commas. It leaves both installations untouched.
+`t/111` uses the 2.0.0 installation to create legacy publications before switching binaries. It checks preview, rollback, repeated application and the documented unfiltered dump and restore. It also verifies business memberships, registrations and the next migration.
+
+`t/062` runs once per supplied installation. The test stops both temporary servers with the original binary, starts the same data directories with the current build and checks registration refresh, schema, generated values and a fresh migration. With a protocol 1 build, it queues a monetary backfill, confirms that protocol 2 refuses the old event, then restarts the old binaries to drain it. It compares the original amount with a new write after the upgrade. Install es_AR.UTF-8 or de_DE.UTF-8 to exercise decimal commas. It leaves both installations untouched.
 
 Protocol 1 events carry locale-specific monetary literals. Protocol 2 always uses the C locale for DDL. Protocol 2 also counts characters in registration signatures across server encodings. The worker checks the protocol before filtering publications. A version mismatch stops replay even on a branch that would have skipped that event. Keep writes paused and drain pending events with the original matching binaries and locale settings. Do not skip the transaction. Previously applied rows in the channel history do not need to be removed.
 
@@ -100,7 +109,7 @@ Rehearse on copies of the deployment with representative tables and data. A dump
 2. Stop migrations and application writes. Wait for a committed marker on every intended destination and drain the registration and DDL backlog. Save the [status and schema reports](operations.md#check-one-node) and representative rows, including stored generated values, historical backfills and sequence-generated IDs.
 3. Prepare a tested restore point. For a PostgreSQL major upgrade, verify extension availability on the target release and run the target release's `pg_upgrade --check` using the planned source and destination configuration. Review that release's logical replication upgrade prerequisites. Stop if a required slot or subscription cannot be preserved or reconstructed from a verified snapshot.
 4. Once every hop has drained, disable the affected subscriptions. Stop downstream nodes before their publishers to avoid disconnects on subscriptions with `disable_on_error`. Install compatible extension binaries on all nodes and restart with the extension preloaded. This repository ships SQL version 1.0. Run an SQL extension update only when the target distribution supplies an applicable update path.
-5. Re-enable the subscriptions that were active before the upgrade. Before allowing writes, compare the registrations, schemas, rows and sequence positions to the baseline. Verify the expected outgoing slots, incoming subscriptions, READY mappings and replication progress on each hop. Resolve any missing WAL or registration before resuming.
+5. [Check and repair legacy publications](operations.md#upgrade-existing-publications) on each node while subscriptions remain disabled. Re-enable the subscriptions that were active before the upgrade. Before allowing writes, compare the registrations, schemas, rows and sequence positions to the baseline. Verify the expected outgoing slots, incoming subscriptions, READY mappings and replication progress on each hop. Resolve any missing WAL or registration before resuming.
 6. In the rehearsal, migrate a representative table with a constant default, insert a row using that default and update an existing row. Verify the backfill, new values, index validity and next sequence-generated key on each intended destination. Check that apply errors and missing updates did not increase. Practice restoring the previous build and data from the restore point if any check fails.
 
 ## Compare PostgreSQL regression syntax

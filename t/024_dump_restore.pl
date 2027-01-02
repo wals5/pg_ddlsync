@@ -91,6 +91,42 @@ SELECT to_regclass('public.orders') IS NULL AND to_regnamespace('ddlsync') IS NU
 		't', 'REC-04.conflict@rollback leave no partial restore');
 }
 
+# An empty publication can predate installation. Its options are also
+# included in pg_dump's redundant CREATE PUBLICATION on restore.
+sub check_reused_publication
+{
+	my ($db, $cmd) = @_;
+	$db->safe_psql('postgres', 'CREATE DATABASE reused');
+	$db->safe_psql('postgres', 'CREATE DATABASE recovered');
+	$db->safe_psql('reused', q{
+CREATE PUBLICATION p_ddl WITH (publish_via_partition_root=true, publish_generated_columns='stored');
+CREATE EXTENSION pg_ddlsync;
+CREATE PUBLICATION p_biz FOR ALL TABLES;
+CREATE TABLE orders(id int PRIMARY KEY);
+SET pg_ddlsync.require_ready_slot=off;
+SELECT ddlsync.register_table('orders');
+INSERT INTO orders VALUES (1)});
+	is($db->safe_psql('reused', q{
+SELECT pubviaroot, pubgencols FROM pg_publication WHERE pubname='p_ddl'}),
+		'f|n', 'REC-23.reused@options');
+	local $ENV{PUBLISHER} = $db->connstr('reused');
+	local $ENV{RESTORED} = $db->connstr('recovered');
+	ok(run_log($cmd), 'REC-23.reused@restore') or return;
+	is($db->safe_psql('recovered', 'SELECT relid FROM ddlsync.managed_tables'),
+		'orders', 'REC-23.reused@registry');
+	is($db->safe_psql('recovered', q{
+SELECT pubname, tablename, pubinsert, pubupdate, pubdelete, pubtruncate
+FROM pg_publication_tables JOIN pg_publication USING (pubname)
+WHERE schemaname='ddlsync' OR pubname='p_ddl'}),
+		'p_ddl|ddl_channel|t|f|f|f', 'REC-23.reused@channel');
+	is($db->safe_psql('recovered', q{
+ALTER TABLE orders ADD COLUMN qty int DEFAULT 5;
+INSERT INTO orders VALUES (2, 8);
+TABLE orders ORDER BY id;
+SELECT count(*) FROM ddlsync.ddl_channel WHERE op_type='ddl' AND table_name='orders'}),
+		"1|5\n2|8\n1", 'REC-23.reused@migration');
+}
+
 sub check_money_restore
 {
 	my ($db, $cmd) = @_;
@@ -164,6 +200,7 @@ DROP TABLE unrelated});
 	unless (@options)
 	{
 		check_guarded_restore($db, $shell->($restore), $source);
+		check_reused_publication($db, $shell->($example));
 		subtest 'REC-21 publisher money restore' => sub { check_money_restore($db, $shell->($example)) };
 	}
 	return $db;

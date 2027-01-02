@@ -10,7 +10,7 @@ use Test::More ();
 use Time::HiRes qw(time usleep);
 
 our @EXPORT_OK = qw(node durable_node subscribe wait_ready wait_channel publication_cutoff wait_apply_lock
-  wait_payment check_payment failover_standby);
+  wait_for_ddl wait_payment check_payment failover_standby);
 
 sub node
 {
@@ -131,6 +131,22 @@ WHERE subname = '$name' AND worker_type = 'apply'
 	$sub->poll_query_until('postgres', "SELECT EXISTS ($waiting)")
 	  or die "$name did not reach the lock on $table";
 	return $sub->safe_psql('postgres', $waiting);
+}
+
+# Send one statement while the caller holds a lock. A wrong blocker or an
+# early completion must fail the assertion without waiting for a timeout.
+# Omit the PID only when another waiter can be ahead in the same queue.
+sub wait_for_ddl
+{
+	my ($node, $session, $id, $sql, $holder) = @_;
+	my $pid = $session->query_safe('SELECT pg_backend_pid()');
+	$session->query_until(qr/starting/, "\\echo starting\n/* $id */ $sql;\n");
+	my $blocked = "cardinality(pg_blocking_pids($pid)) > 0";
+	$node->poll_query_until('postgres', qq{
+SELECT $blocked OR (state LIKE 'idle%' AND query LIKE '/* $id */%')
+FROM pg_stat_activity WHERE pid = $pid}) or die "$id second command stalled";
+	my $expected = defined $holder ? "$holder = ANY(pg_blocking_pids($pid))" : $blocked;
+	Test::More::is($node->safe_psql('postgres', "SELECT $expected"), 't', "$id\@wait");
 }
 
 # Poll only while a marker can still arrive. A zero timeout allows one

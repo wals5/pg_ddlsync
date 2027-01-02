@@ -4,7 +4,7 @@
 use strict;
 use warnings FATAL => 'all';
 use Test::More;
-use t::DDLSync qw(node subscribe);
+use t::DDLSync qw(node subscribe wait_for_ddl);
 
 my $register = q{SELECT ddlsync.register_table('invoice')};
 my $tax = 'tax int GENERATED ALWAYS AS (price / 10) STORED';
@@ -49,8 +49,7 @@ INSERT INTO invoice VALUES (0, 70)});
 	my $waiting = $pub->background_psql('postgres', on_error_stop => 0);
 	my $holder_pid = $holder->query_safe('SELECT pg_backend_pid()');
 	# For implicit membership, take a transaction snapshot before the change.
-	$waiting->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ') if $change ne 'option';
-	my $waiting_pid = $waiting->query_safe('SELECT pg_backend_pid()');
+	$waiting->query_safe('BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1') if $change ne 'option';
 	$holder->query_safe("BEGIN; $one");
 	if ($live && $first eq 'option')
 	{
@@ -64,15 +63,7 @@ ROLLBACK});
 		is($rc, 0, "$case\@concurrent compatible column can be added before the option commits")
 		  or diag $err;
 	}
-	$waiting->query_until(qr/starting/, "\\echo starting\n/* $case */ $two;\n");
-
-	# An early completion is a failure too. Observe it without waiting for a timeout.
-	my $blocked = "$holder_pid = ANY(pg_blocking_pids($waiting_pid))";
-	$pub->poll_query_until('postgres', qq{
-SELECT $blocked OR (state LIKE 'idle%' AND query LIKE '/* $case */%')
-FROM pg_stat_activity WHERE pid = $waiting_pid}) or die "$case second command stalled";
-	is($pub->safe_psql('postgres', "SELECT $blocked"), 't',
-		"$case\@wait second command waits for the first transaction");
+	wait_for_ddl($pub, $waiting, $case, $two, $holder_pid);
 	$holder->query_safe($end);
 	my $result = $waiting->query(q{\echo :SQLSTATE :LAST_ERROR_MESSAGE});
 	like($result, $end eq 'commit' ? qr/0A000 .*$name.*public\.invoice.*tax/ : qr/^\s*00000\s*$/,

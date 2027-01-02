@@ -33,7 +33,7 @@ CREATE TABLE ddlsync.managed_tables (
 -- Only registrations are configuration. Never restore historical channel rows.
 SELECT pg_catalog.pg_extension_config_dump('ddlsync.managed_tables', '');
 
--- Cover FOR ALL TABLES publications created before the extension.
+-- Check pre-existing publications and exclude internal tables from FOR ALL TABLES.
 CREATE FUNCTION ddlsync._exclude_internal_tables() RETURNS void
 AS 'MODULE_PATHNAME', 'ddlsync_exclude_internal_tables'
 LANGUAGE C;
@@ -66,7 +66,10 @@ BEGIN
         CREATE PUBLICATION p_ddl FOR TABLE ddlsync.ddl_channel WITH (publish = 'insert');
     ELSE
         ALTER PUBLICATION p_ddl SET TABLE ddlsync.ddl_channel;
-        ALTER PUBLICATION p_ddl SET (publish = 'insert');
+        -- Keep pg_dump's declaration identical to that of a fresh install.
+        ALTER PUBLICATION p_ddl SET (publish = 'insert',
+                                     publish_via_partition_root = false,
+                                     publish_generated_columns = 'none');
     END IF;
 END;
 $$;

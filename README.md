@@ -38,6 +38,8 @@ In PostgreSQL, a **table access method (Table AM)** is a table's storage engine.
 
 **pg_ddlsync 2.0.0 uses DDL protocol 2** with a fixed monetary format. Builds using protocol 1, including releases 1.0.0 and 1.1.0, require a [coordinated restart](./docs/validation.md#upgrade-rehearsal). Pause writes and migrations. Drain registration, refresh and DDL events on every hop using the old binaries. Install the same build on all nodes and restart them before resuming replication. Replay stops on a protocol mismatch. The SQL extension version remains `1.0`. No `ALTER EXTENSION UPDATE` is needed.
 
+**Upgrading an existing database, including 2.0.0?** Before resuming replication, [check the old publication definitions](./docs/operations.md#upgrade-existing-publications) on every node. A binary upgrade leaves existing publications in place. The migration script previews changes by default.
+
 On each server, install the PostgreSQL 19 development files and put that installation's `pg_config` on your `PATH`. From the extension directory, run the following commands with an account that can write to the PostgreSQL installation.
 
 ```sh
@@ -77,6 +79,8 @@ The subscriber needs a connection to the publisher. This example assumes a role 
 ```sql
 CREATE EXTENSION pg_ddlsync;
 ```
+
+For databases with publications already in place, [check the existing memberships](./docs/operations.md#existing-databases) before installing.
 
 **On the publisher**, create the business publication after the extension.
 
@@ -198,6 +202,8 @@ Keep at least one publication covering each registered table on every intended s
 
 **Change for scripts written for 2.0.0.** When attaching `p_ddl` or changing a subscription that already carries it, [drain the existing route](./docs/operations.md#replace-a-publication) before adding or removing publication names. Supply a fresh `WITH (ddlsync_cutoff = '…')` on each `ADD PUBLICATION`, `DROP PUBLICATION` or `SET PUBLICATION` that changes membership. Keep the default refresh. This includes additions such as a sequence publication and changes with an empty registry. Creating a subscription and reordering the same names need no cutoff.
 
+Concurrent changes to the same subscription can wait. After a wait, attachment uses the current streaming mode and publication list. Run changes to the same subscription in separate statements. An event trigger cannot replace the target of a pending change or claim the channel a second time.
+
 To remove the last route, call `ddlsync.unregister_table('app.orders')` on the publisher and wait for every subscriber to apply it before detaching. Before reattaching a populated table, reconcile its data and schema. Use `copy_data = false` only when both already match.
 
 ### Adding a subscriber to a registered table
@@ -221,11 +227,15 @@ Changing a filter affects future delivery. [Reconcile missed changes](docs/opera
 
 Keep `publish_generated_columns = 'none'` (the default) so each node computes stored generated columns locally. pg_ddlsync rejects incompatible publications during registration, managed table changes and publication changes.
 
+For a virtual column, PostgreSQL 19 compares this setting across all publications of the table in **one subscription** that sends row changes. Different subscriptions may use different settings. pg_ddlsync checks publication lists reported by active senders during registration, ALTER and publication changes. Creating or renaming a publication can affect a subscription that already lists its name. Recheck the settings when combining publications on a subscriber or reconnecting an offline subscription. The publisher cannot see an offline subscriber's publication list.
+
 If any publication sends updates or deletes, keep generated columns out of the replica identity. This rules out `REPLICA IDENTITY FULL` on tables with stored or virtual generated columns. Use an ordinary primary key or a suitable unique index. A generated column in `INCLUDE` is fine. Insert-only publications can still use FULL. Switch keys before enabling updates or deletes.
 
 Registration, managed ALTER and publication changes check this rule. A relay checks the final key before committing a replayed transaction, so switching away from FULL and adding a generated column can share one ALTER. Publishing updates or deletes for a schema or all tables can hold read locks on affected registered tables until commit. Keep those publication changes short.
 
 Adding a stored generated column locally or replaying the addition on a relay can wait for a concurrent publication change. The lock on the extension object covers the database and is acquired before looking up the table, so even a stored addition on an unregistered table can wait. Ordinary and virtual column additions do not take this extra lock. If an incompatible publication commits first on a relay, the incoming transaction stops there. Restore `publish_generated_columns = 'none'` on the publication named in the error, then enable the incoming subscription if it disabled itself. Verify the new column and the next row on the downstream node.
+
+Schema-wide and all-table publication changes and changes to `publish` or `publish_generated_columns` can queue behind one another before they lock tables. Explicit additions can wait for these changes. On a relay, registration of a pre-existing table waits for explicit additions involving that table. Removing an explicit member still checks for lost routes, without taking a replica key lock on each retained table.
 
 Registration supports different database encodings when PostgreSQL can convert all identifiers, expressions and values between the nodes. Use the [same build of pg_ddlsync](#installation) on every node.
 
@@ -270,6 +280,8 @@ On the subscriber, ordinary index builds can proceed alongside readers. Writes t
 
 ## Supported DDL Matrix
 
+An identity sequence must have the same type as its column's base type at registration and refresh. Check the [sequence definitions](./docs/operations.md#defaults-and-sequences) before attaching existing tables. A separately owned `serial` sequence may have a different type.
+
 You can change or remove a `serial` default before registration and use `SET DEFAULT NULL` on a registered column. When converting an existing column to an identity, clear the old default before ADD IDENTITY. Index attachments run before identity sequences are created, so a rename can release a sequence name. [Identity sequence settings](./docs/operations.md#defaults-and-sequences) replicate with the column definition. Each node keeps its own sequence counter. [Synchronize counters before switching writers](./docs/operations.md#switch-writers-on-postgresql-19).
 
 Register a standalone heap table. A table created with `CREATE TABLE ... OF` has a dependency on a composite type that registration cannot reproduce. Use an ordinary table on both nodes. If the binding is no longer needed, detach it with `ALTER TABLE ... NOT OF` before registration. A composite **column** is supported when its type exists on both nodes. Registered tables cannot become partitions or inheritance parents or children, even inside `CREATE SCHEMA`.
@@ -278,9 +290,17 @@ Register a standalone heap table. A table created with `CREATE TABLE ... OF` has
 
 Registration and refresh reject invalid publisher indexes. A failed concurrent build can leave one behind. Rebuild it or remove it before retrying. Replaying its definition would create a valid index on the subscriber and could enforce uniqueness there alone.
 
+Plain `REINDEX` preserves an index's OID. `REINDEX CONCURRENTLY` replaces it, so a stored `regclass` constant can still point at the old OID. The extension checks direct catalog dependencies of registered definitions before concurrent index, table, schema or database rebuilds. Use plain `REINDEX` for referenced indexes. PostgreSQL does not track arbitrary row values or every reference embedded in a composite or array constant. Check those uses separately before concurrent maintenance.
+
+A trigger can run before the outer DDL has reached the channel. Issue synchronized changes on the same table and commands depending on a new table name, index or identity sequence as separate statements in one transaction. After an ALTER changes the row definition or its checks, issue inserts and updates after the statement returns. Start triggers can still write against the old definition. Unrelated audit writes and independent table changes remain possible. Finish a schema rename before registering tables in it.
+
+For table alterations, renames, comments, index creation and concurrent reindexing, use qualified targets. The extension fixes the target schema before start triggers can change `search_path`. If an initially missing table appears during `ALTER TABLE IF EXISTS`, the command can roll back. Retry after making the intended table visible.
+
 Object references can have opposite OID order on different nodes. Stored generated columns, backfills on populated tables, enforced table and domain `CHECK` constraints, index expressions and partial index predicates reject ordering by those IDs, including `LEAST`, `GREATEST`, `array_sort`, `width_bucket` with array thresholds and comparisons such as `ARRAY[a] < ARRAY[b]`. This includes references inside records and arrays. For example, `btrecordcmp(ROW(a), ROW(b))` orders the underlying references. Use stable keys for ordering. Ordinary record equality and sorting numeric fields remain supported. For a function returning `record`, declare its output fields with `OUT` parameters or use a named composite. Ordering a record with an unknown layout raises `0A000`. Use qualified object names inside functions and keep their behavior identical on all nodes.
 
 These expressions also reject `hash_array`, `hash_record` and their `_extended` variants on values containing object references. For example, `hash_array(ARRAY[r])` uses the local OID of a `regclass` column `r`. For an integer business key `id`, `hash_array(ARRAY[id])` gives the same result on both nodes.
+
+Enum labels can have the same sort order and different local OIDs. Avoid `hashenum`, nested enum hashes, physical record ordering and hash partition tests on those values in persisted expressions. Use logical enum comparisons instead. Ordinary enum hash indexes remain supported. Binary send functions such as `regclasssend` also expose local OIDs even when the subscription uses text replication.
 
 Range construction and containment can compare bounds. PostgreSQL also sorts the components of a multirange. In these checked expressions, functions and operators that directly take or return ranges or multiranges with object references in their bounds are unsupported. Use a stable range subtype such as an integer or date.
 
@@ -317,7 +337,7 @@ If an implicit rebuild resolves a function or operator in a different schema, th
 | Category | Behavior | Covered Operations |
 | :--- | :--- | :--- |
 | **Set B: Synchronized** | Deparsed from `pg_catalog` into canonical SQL and replayed on subscribers | `ALTER TABLE` (`ADD/DROP COLUMN`, `ALTER TYPE [COLLATE]`, `SET/DROP DEFAULT`, `SET/DROP NOT NULL`, `SET/DROP EXPRESSION`, `ADD/SET/DROP IDENTITY`, `ADD/VALIDATE/DROP CONSTRAINT` for `PRIMARY KEY` / `UNIQUE` / `CHECK` / named `NOT NULL`, `REPLICA IDENTITY`, multi-subcommand `ALTER TABLE`), `CREATE/ALTER RENAME/DROP INDEX`, `RENAME TABLE/COLUMN/CONSTRAINT`, `COMMENT ON TABLE/COLUMN/INDEX/CONSTRAINT` (user columns only), single-table `DROP TABLE`, `unregister_table()` |
-| **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, comments on system columns such as `ctid` and `xmin`, `CLUSTER`, `REINDEX`, `VACUUM` |
+| **Set A: Pass-Through** | Allowed locally on publisher with zero channel overhead | `ALTER TABLE SET/RESET (...)` (`fillfactor`, `autovacuum_*`), `ALTER COLUMN SET STATISTICS/STORAGE/COMPRESSION/OPTIONS`, `OWNER TO`, `GRANT/REVOKE`, publisher triggers/rules/RLS, comments on system columns such as `ctid` and `xmin`, `CLUSTER`, plain `REINDEX`, `VACUUM` |
 | **Set C: Guarded** | Rejected during registration or migration | Unpublished tables, unready slots, typed/partitioned/inherited/unlogged/temp/foreign/zero-column tables, arrays with zero or multiple declared dimensions, foreign keys/exclusion/deferrable constraints (including inline keys), publication row/column filters, `SET SCHEMA`, `SET UNLOGGED`, `ALTER COLUMN TYPE ... USING`, `ADD COLUMN` with `serial`/`IDENTITY`, publisher `CREATE/DROP INDEX CONCURRENTLY`, `DROP ... CASCADE`, `DROP OWNED BY`, and unapproved subscriber local DDL |
 
 ---

@@ -119,6 +119,9 @@ INSERT INTO legacy DEFAULT VALUES;
 like($sub->safe_psql('postgres', $report),
 	qr/"public.legacy", "column id", "identity increment", "17"/,
 	'the report follows the identity sequence even when the old serial sequence remains');
+like($sub->safe_psql('postgres', $report),
+	qr/"public\.legacy", "sequence public\.legacy_id_seq", "owned by", "id"/,
+	'OPS-05.converted@owner the old serial is still owned after the default is removed');
 
 my $counter = 'SELECT last_value, is_called FROM ranges_id_seq';
 migrate('tighten lower bound with a publisher restart', q{

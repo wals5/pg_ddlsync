@@ -125,7 +125,9 @@ This check does not intercept PostgreSQL promotion or automatically pause worker
 
 ## Existing databases
 
-Run `CREATE EXTENSION pg_ddlsync;` on both nodes. Installation automatically excludes the channel and registry from existing `FOR ALL TABLES` publications. Existing exclusions, options and sequence membership stay in place. If a publication named `p_ddl` already contains other objects, resolve the naming conflict before installation.
+Run `CREATE EXTENSION pg_ddlsync;` on both nodes. Installation automatically excludes the channel and registry from existing `FOR ALL TABLES` publications. Existing exclusions, options and sequence membership stay in place. If a publication covers the `ddlsync` schema, installation names that publication and rolls back. Remove the schema from its membership before retrying.
+
+Resolve any name conflict with a nonempty `p_ddl` before installation. Installation reuses an empty `p_ddl` and resets its options to match a fresh installation so that a full dump can be restored. Only inserts on `ddlsync.ddl_channel` are published, with `publish_via_partition_root = false` and `publish_generated_columns = 'none'`.
 
 To verify membership on the publisher, expect only `p_ddl` with `ddl_channel`.
 
@@ -137,6 +139,27 @@ WHERE schemaname = 'ddlsync' ORDER BY 1, 2;
 - For an existing subscription, [check compatibility](#check-an-existing-subscription) before attaching `p_ddl`.
 - For a new subscription to a populated table, create the matching table on the subscriber before subscribing and let PostgreSQL copy the data.
 - In both cases, [verify readiness](#before-registration) before calling `ddlsync.register_table` on the publisher.
+
+### Upgrade existing publications
+
+Replacing the binary leaves the SQL 1.0 installation in place. An older install, including 2.0.0, could inherit options from an empty `p_ddl` or install into a schema already published by another publication. A full restore can then fail with `publication "p_ddl" already exists` or `ddlsync.managed_tables must not be published`.
+
+Follow the [upgrade rehearsal](validation.md#upgrade-rehearsal). After restarting with the new build preloaded, keep writes, DDL and replication paused. Use a separate psql session as a database administrator in each database with pg_ddlsync installed, including subscribers and relays. From the extension source directory, preview the affected publications.
+
+```sh
+psql -X -d "$UPGRADE_DB" -f tools/upgrade_publications.sql
+```
+
+If both results are empty, skip the repair. Otherwise review the named publications and their subscribers. The first result identifies a channel that needs `publish_via_partition_root = false` or `publish_generated_columns = 'none'`. The second lists publications that include the entire `ddlsync` schema. Confirm that these streams should carry no tables from that schema. Keep a restore point before applying changes.
+
+```sh
+psql -X -d "$UPGRADE_DB" -v apply=on -f tools/upgrade_publications.sql
+psql -X -d "$UPGRADE_DB" -f tools/upgrade_publications.sql
+```
+
+The script uses a single transaction. It temporarily sets `pg_ddlsync.enabled` off in that transaction to issue native publication DDL. It resets only the two channel options and removes only the `ddlsync` schema membership from each affected publication. It preserves publication names, other members, registrations and channel history. It stops and rolls back if the extension is missing, the channel has an unexpected definition or removing the schema could drop a business table from a stream. Resolve such conflicts explicitly before retrying.
+
+Expect two empty results on the second preview. Verify [internal table membership](#existing-databases), business publication members and subscription mappings before resuming. Rehearse a [full publisher restore](#restore-a-publisher) on an isolated database using a **new** archive. An existing dump still contains the old declarations.
 
 ### Check an existing subscription
 
@@ -230,11 +253,15 @@ For A → B → C, run these checks for A → B and again for B → C, using B's
 
 When registration creates a table, it preserves owned sequences and the current column defaults. You can rename a `serial` sequence or change or drop the default before registration. After registration, both `DROP DEFAULT` and `SET DEFAULT NULL` follow the resulting PostgreSQL definition.
 
-Owned sequences must be logged before registration. When adding an identity to an existing column, omit `UNLOGGED` or specify `LOGGED`. Once a table is registered, use `ALTER TABLE ... ALTER COLUMN` to change identity settings. Direct renames, drops, definition changes and changes of ownership for its sequences are rejected. This includes attaching a new sequence with `OWNED BY`. A standalone `ALTER SEQUENCE ... RESTART` still changes only the local counter.
+Owned sequences must be logged before registration. For an identity column, the sequence type must match the column's base type when you register or refresh the table. A mismatch can turn an implicit bound into a fixed bound or put it outside the subscriber's type range. Align the types before retrying. Automatically owned serial sequences can use an independent type. When adding an identity to an existing column, omit `UNLOGGED` or specify `LOGGED`. Once a table is registered, use `ALTER TABLE ... ALTER COLUMN` to change identity settings. Direct renames, drops, definition changes and changes of ownership for its sequences are rejected. This includes attaching a new sequence with `OWNED BY`. A standalone `ALTER SEQUENCE ... RESTART` still changes only the local counter.
+
+On PostgreSQL 19, `LIKE ... INCLUDING IDENTITY` can copy the bounds of an integer column's sequence but give the new sequence type `bigint`. Check the copy even if the template's types match. For an integer column with compatible bounds and current value, run `ALTER SEQUENCE public.jobs_id_seq AS integer` on the new sequence before registration.
 
 A table created with `LIKE ... INCLUDING DEFAULTS` or `INCLUDING ALL` can still reference the template's `serial` sequence. Create that sequence under the same qualified name on every subscriber before registering the copy.
 
-The [schema report](#compare-definitions) shows the identity mode, qualified sequence name, start, increment, minimum, maximum, cache and cycle settings for each identity column. These settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
+The [schema report](#compare-definitions) shows the identity mode and the qualified sequence name, type, start, increment, minimum, maximum, cache and cycle settings. It lists automatically owned sequences separately with their owner columns and static options. Compare ownership even when both defaults call the same sequence. Dropping the owning column removes its sequence and can release the name for an identity. PostgreSQL 19 sequence synchronization checks the type, start, increment, bounds and cycle setting. A cache difference alone allows synchronization.
+
+Identity settings replicate when registration creates a table and when you use `ALTER TABLE ... ALTER COLUMN` to add or change an identity. For tables already present on both nodes, compare the definitions before registration. Registration does not repair earlier differences.
 
 Replicated rows carry their assigned IDs. They do not advance the local sequence. The extension leaves `RESTART` and live counters local. If a new identity bound, including one imposed by narrowing the column type, excludes the subscriber's current counter, PostgreSQL needs a valid value to apply the change. In that case the subscriber restarts at the new definition's start value. Check sequence positions before allowing local inserts after a failover.
 
@@ -280,7 +307,7 @@ Each line identifies the table, object, property and value. Matching reports pro
 
 The report includes comments on tables, user columns, constraints and indexes. It also lists domain bases, defaults and constraints, enum labels in order, composite fields, collation settings and versions (including custom ICU rules for the database default), and definitions of user functions referenced directly by defaults, generated expressions, indexes or constraints. Review function text before sharing a report. It follows column types and types referenced by column or domain defaults, generated expressions, table and domain checks, and indexes. This includes the result types of functions and operators used directly in those expressions. It follows array elements, domain bases, composite fields, ranges and multiranges recursively. It lists directly referenced functions, including those used by nested domain constraints, and the implementations of user-defined operators in these expressions. Compare indirect function calls, external libraries and sequence positions separately.
 
-A stored boolean can depend on the database locale even when the table has no text columns. On PostgreSQL 19 the report checks stored expressions for explicit `COLLATE "default"` and operators that take the default collation and return a noncollatable value, such as a text comparison. It also checks comparisons with `ANY` or `ALL`, row comparisons, `LEAST`, `GREATEST` and index key collations. Other implicit uses and comparisons inside functions can escape the report. Compare the database defaults on both nodes and check stored results by key.
+A stored boolean can depend on the database locale even when the table has no text columns. On PostgreSQL 19 the report checks stored expressions for explicit `COLLATE "default"` and operators that take the default collation and return a noncollatable value, such as a text comparison. It includes function inputs that use the database default, even when a generated column has a fixed output collation. For example, `lower(chr(id+72))` can differ between English and Turkish databases. Apply `COLLATE "C"` to the argument of `lower` to select a fixed input collation. It also checks comparisons with `ANY` or `ALL`, row comparisons, `LEAST`, `GREATEST` and index key collations. Other implicit uses and comparisons inside functions can escape the report. Compare the database defaults on both nodes and check stored results by key.
 
 ```sql
 SELECT datlocprovider, datlocale, datcollate, datctype, daticurules,
@@ -311,6 +338,8 @@ FROM public.invoice WHERE id IN (1, 2) ORDER BY id;
 A corrected default changes future inserts. Check for earlier backfill differences even if the reports now match.
 
 ## Restore a publisher
+
+After a binary upgrade, [check existing publications](#upgrade-existing-publications) before creating the archive.
 
 A full `pg_dump` includes registered tables by qualified name and preserves registration timestamps. PostgreSQL resolves the names to the new local OIDs. The dump omits historical channel rows. Restoring creates a new origin ID. The extension accepts the two redundant declarations of the insert-only `p_ddl` channel emitted by `pg_dump`.
 

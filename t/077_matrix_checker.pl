@@ -68,6 +68,30 @@ check("$sub\n" . <<'TAP', undef, 'diagnostics and TODO subtests do not fail a pa
     1..1
 not ok 3 - later # TODO pending
 TAP
+
+# Test::More prints a subtest's directive only after the inner assertions.
+my $nested = <<'TAP';
+[12:00:00.010](0.001s) # Subtest: outer
+[12:00:00.011](0.001s)     # Subtest: inner
+[12:00:00.012](0.001s)         ok 1 - SAMPLE-01.base@sub
+        1..1
+    ok 1 - inner
+    1..1
+TAP
+check($nested . 'ok 2 - outer', undef, 'passing nested observation');
+my $missing = qr/Missing observations: SAMPLE-01\.base\@sub/;
+for my $parent ('ok 2 - outer # TODO later', 'not ok 2 - outer # TODO later',
+	'ok 2 - outer # SKIP unavailable', 'not ok 2 - outer')
+{
+	check($nested . $parent, $missing, 'discard observations under ' . $parent);
+}
+check(($nested =~ s/ok 1 - inner/ok 1 - inner # TODO later/r) . 'ok 2 - outer',
+	$missing, 'passing outer subtest cannot restore a TODO observation');
+check($nested, qr/unfinished subtest/, 'no evidence before the parent result');
+check("    $sub", $missing, 'indented output outside a subtest is not evidence');
+check("# Subtest: outer\n    ok 1 - unrelated\n    1..1\n$sub",
+	$missing, 'a subtest summary cannot replace an assertion');
+
 $ENV{PG_DDLSYNC_LOAD} = 1;
 check($sub, qr/Missing IDs: SAMPLE-02\.base/, 'load coverage enabled');
 my $load = "$sub\nok 3 - SAMPLE-02.base\@rows";
